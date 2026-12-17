@@ -105,7 +105,9 @@ def test_negative_posterior_failure_penalty_monotonic(tmp_path):
         for i in range(fails):
             brain.record(_cand(-0.5), decision="revert",
                          measured_gain=-0.5, note=str(i))
-        brain.record(_cand(-0.5), decision="keep", measured_gain=-0.5,
+        # keep now requires a positive measured gain (round 3 shared
+        # admissible domain); small positive keep, posterior stays low
+        brain.record(_cand(-0.5), decision="keep", measured_gain=0.01,
                      note="keep")
         scores.append(brain.score(_cand(-0.5)))
     assert scores == sorted(scores, reverse=True)

@@ -142,12 +142,41 @@ def write_tiny_gguf(path, spec) -> dict:
     path.write_bytes(data)
     return {"path": str(path), "size": len(data), "spec": dict(spec)}
 
+# ggml tensor types: type id -> (name, block elements, block bytes)
+_TENSOR_TYPES = {
+    0: ("F32", 1, 4), 1: ("F16", 1, 2), 2: ("Q4_0", 32, 18),
+    3: ("Q4_1", 32, 20), 6: ("Q5_0", 32, 22), 7: ("Q5_1", 32, 24),
+    8: ("Q8_0", 32, 34), 9: ("Q8_1", 32, 36), 10: ("Q2_K", 256, 84),
+    11: ("Q3_K", 256, 110), 12: ("Q4_K", 256, 144), 13: ("Q5_K", 256, 176),
+    14: ("Q6_K", 256, 210), 15: ("Q8_K", 256, 292), 16: ("IQ2_XXS", 256, 66),
+    17: ("IQ2_XS", 256, 74), 18: ("IQ3_XXS", 256, 50), 19: ("IQ1_S", 256, 50),
+    20: ("IQ4_NL", 32, 18), 21: ("IQ3_S", 256, 110), 22: ("IQ2_S", 256, 82),
+    23: ("IQ4_XS", 256, 136), 24: ("I8", 1, 1), 25: ("I16", 1, 2),
+    26: ("I32", 1, 4), 27: ("I64", 1, 8), 28: ("F64", 1, 8),
+    29: ("IQ1_M", 256, 56), 30: ("BF16", 1, 2),
+}
+
+def tensor_nbytes(ttype, dims) -> int:
+    """Byte size of a tensor of ggml type `ttype`; unknown types and
+    element counts not divisible by the block size raise ValueError."""
+    if ttype not in _TENSOR_TYPES:
+        raise ValueError(f"unknown GGUF tensor type {ttype}")
+    name, block_elems, block_bytes = _TENSOR_TYPES[ttype]
+    n = math.prod(dims)
+    if n % block_elems:
+        raise ValueError(f"tensor element count {n} not divisible by "
+                         f"{name} block size {block_elems}")
+    return (n // block_elems) * block_bytes
+
 def read_gguf_header(path) -> dict:
     """Parse header + metadata keys + tensor table (verification only).
 
     Every read is bounds-checked: truncated files, absurd counts,
-    overlong strings, unknown types, unaligned or out-of-file tensor
-    offsets raise ValueError — never struct.error/IndexError."""
+    overlong strings, unknown metadata/tensor types, duplicate
+    metadata keys or tensor names, empty names, ndims outside 1..4,
+    non-power-of-two or inconsistent alignment, unaligned offsets,
+    tensor data beyond EOF (all dtypes, block sizes included) and
+    overlapping tensor ranges raise ValueError — never struct.error."""
     data = Path(path).read_bytes()
     def need(pos, n, what):
         if pos < 0 or n < 0 or pos + n > len(data):
@@ -180,54 +209,84 @@ def read_gguf_header(path) -> dict:
         need(pos, 4, what)
         (v,) = struct.unpack_from("<I", data, pos); pos += 4
         return v
-    def skip_value(t, depth=0):
+    _META_FMT = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
+                 6: "<f", 7: "<B", 10: "<Q", 11: "<q", 12: "<d"}
+    def read_value(t, depth=0):
         nonlocal pos
         if depth > 4:
             raise ValueError("GGUF metadata nesting too deep")
-        sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
         if t == _STR:
-            read_str()
-        elif t == _ARR:
+            return read_str()
+        if t == _ARR:
             need(pos, 12, "array header")
             elem, count = struct.unpack_from("<IQ", data, pos); pos += 12
             if count > 10_000_000:
                 raise ValueError("absurd GGUF array count")
-            for _ in range(count): skip_value(elem, depth + 1)
-        elif t in sizes:
-            need(pos, sizes[t], "metadata value")
-            pos += sizes[t]
-        else:
-            raise ValueError(f"unknown GGUF metadata type {t}")
-    keys = []
+            if elem == _ARR:
+                raise ValueError("nested GGUF metadata arrays unsupported")
+            return [read_value(elem, depth + 1) for _ in range(count)]
+        if t in _META_FMT:
+            fmt = _META_FMT[t]
+            need(pos, struct.calcsize(fmt), "metadata value")
+            (v,) = struct.unpack_from(fmt, data, pos)
+            pos += struct.calcsize(fmt)
+            if t == 7 and v not in (0, 1):
+                raise ValueError(f"invalid GGUF bool byte {v}")
+            return bool(v) if t == 7 else v
+        raise ValueError(f"unknown GGUF metadata type {t}")
+    keys, metadata = [], {}
     for _ in range(n_kv):
-        keys.append(read_str())
-        skip_value(read_u32("metadata type"))
-    tensors = []
+        key = read_str()
+        if not key:
+            raise ValueError("empty GGUF metadata key")
+        if key in metadata:
+            raise ValueError(f"duplicate GGUF metadata key {key!r}")
+        metadata[key] = read_value(read_u32("metadata type"))
+        keys.append(key)
+    alignment = metadata.get("general.alignment", _ALIGNMENT)
+    if (type(alignment) is not int or alignment < 8
+            or alignment > 4096 or alignment & (alignment - 1)):
+        raise ValueError(f"invalid GGUF alignment {alignment!r}: "
+                         "must be a power of two in [8, 4096]")
+    tensors, seen_names = [], set()
     for _ in range(n_tensors):
         name = read_str()
+        if not name:
+            raise ValueError("empty GGUF tensor name")
+        if name in seen_names:
+            raise ValueError(f"duplicate GGUF tensor name {name!r}")
+        seen_names.add(name)
         nd = read_u32("tensor ndims")
-        if nd > 4:
+        if nd < 1 or nd > 4:
             raise ValueError(f"absurd tensor ndims {nd}")
         need(pos, 8 * nd + 12, "tensor dims/type/offset")
         dims = struct.unpack_from(f"<{nd}Q", data, pos); pos += 8 * nd
         if any(d == 0 or d > 2**40 for d in dims):
             raise ValueError(f"absurd tensor dims {dims}")
         ttype, off = struct.unpack_from("<IQ", data, pos); pos += 12
-        tensors.append({"name": name, "dims": list(dims),
-                        "type": ttype, "offset": off})
-    data_start = pos + (-pos) % _ALIGNMENT
+        nbytes = tensor_nbytes(ttype, dims)  # unknown type raises
+        tensors.append({"name": name, "dims": list(dims), "type": ttype,
+                        "type_name": _TENSOR_TYPES[ttype][0],
+                        "offset": off, "nbytes": nbytes})
+    data_start = pos + (-pos) % alignment
     if tensors and data_start > len(data):
         raise ValueError("truncated GGUF: tensor data start beyond EOF")
+    ranges = []
     for t in tensors:
-        if t["offset"] % _ALIGNMENT:
+        if t["offset"] % alignment:
             raise ValueError(f"tensor {t['name']} offset {t['offset']} "
-                             f"not {_ALIGNMENT}-aligned")
-        if t["type"] == _TENSOR_F32:
-            nbytes = 4 * math.prod(t["dims"])
-            if data_start + t["offset"] + nbytes > len(data):
-                raise ValueError(f"truncated GGUF: tensor {t['name']} "
-                                 f"data beyond EOF")
+                             f"not {alignment}-aligned")
+        start = data_start + t["offset"]
+        end = start + t["nbytes"]
+        if end > len(data):
+            raise ValueError(f"truncated GGUF: tensor {t['name']} "
+                             f"data beyond EOF")
+        ranges.append((start, end, t["name"]))
+    ranges.sort()
+    for (s1, e1, n1), (s2, e2, n2) in zip(ranges, ranges[1:]):
+        if s2 < e1:
+            raise ValueError(f"overlapping GGUF tensors {n1!r} and {n2!r}")
     return {"version": version, "n_tensors": n_tensors, "n_kv": n_kv,
-            "metadata_keys": keys, "tensors": tensors,
-            "alignment": _ALIGNMENT,
+            "metadata_keys": keys, "metadata": metadata,
+            "tensors": tensors, "alignment": alignment,
             "data_start_aligned": data_start}

@@ -176,7 +176,8 @@ def copperhead_kernels(engine="auto", optimize=None):
     def dequant_q8_0_checked(scales, quants):
         """Explicit-f32 Q8_0: scale rounded through f16->f32 before the
         kernel; int8 * f16-scale product is exact in f64, then each
-        output is rounded to f32 — identical to upstream f32 multiply.
+        output is rounded to f32. Reference-checked twin only; no
+        upstream-equivalence claim is made for this list kernel.
         Still a rejected llama.cpp candidate (list kernel loses to
         NumPy/ggml, see gasgiant.REJECTED); correctness twin only."""
         scales, quants = _validate_dequant_q8(scales, quants)
@@ -196,7 +197,9 @@ def copperhead_tooling_kernels():
     quantize_q8_0 wrapper computes per-block f32 scale/id and f16
     stored scale in Python (nb iterations), then the Copperhead kernel
     does the 32-wide work: product of two f32 values is exact in f64,
-    so round-half-away in the kernel is upstream-exact."""
+    so round-half-away in the kernel matches the reference
+    implementation. No upstream-equivalence claim: this remains a
+    rejected llama.cpp candidate vs NumPy/ggml (see gasgiant.REJECTED)."""
     import copperhead as cp
     @cp.jit(engine="auto", optimize="forward")
     def _dequant_q4_0(scales, packed):

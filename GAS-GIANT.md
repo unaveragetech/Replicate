@@ -60,6 +60,44 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 3 — expert round-2 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 2: 140/140 bundled, prior adversarial 51/57, new
+adversarial 10/44 — canonical-record round:
+
+- `ExperimentRecord`: unique attempt ID, workload and treatment
+  fingerprinted separately (type-tagged canonical SHA-256), logits
+  as validated shape/dtype/byte-order metadata, raw timing samples
+  preserved grouped by arm, declared fingerprints recomputed.
+- `compare_logits_binary`: exact byte-length validation, reshape by
+  declared shape/dtype (f16/f32/f64, either byte order), finite
+  check, per-row argmax, hashes — metadata feeds the record.
+- Transactional SQLite `ExperimentLedger`: unique attempt IDs,
+  validated records only, commit before any model update (brain
+  learns only from committed records; JSONL path same ordering),
+  exact replay idempotent, conflicting ID raises, JSONL export.
+  Brain accepts a `.db`/`.sqlite` ledger path.
+- One shared admissible domain for candidate priors, gate, brain,
+  ledger and record: effort/risk in [0,1], gain in (-1, +1000%],
+  keep requires a measured positive plausible gain.
+- Parser: full original record preserved per row (model SHA, seed,
+  n_depth, mmap, reps, raw samples), duplicate JSON keys reject,
+  zero-work rows and non-bool flash_attn/use_mmap drop, NaN/Infinity
+  literals poison only their own row.
+- GGUF reader: unknown tensor types, block-divisibility, duplicate
+  tensor names/metadata keys, empty names, alignment metadata
+  validation, all-dtype bounds, overlapping tensor ranges.
+- Bundle: missing tests directory raises, empty test files and
+  case-colliding entries reject.
+- Q8 twin docstrings: upstream-equivalence claims removed; still a
+  rejected llama.cpp candidate vs NumPy/ggml.
+
+198 Gas Giant tests pass (126 prior, one prior test updated for the
+keep-requires-positive-gain domain, + 72 new). Full suite 210 passed
+with 2 pre-existing engine failures in this environment (verified
+identical on the pre-round tree).
+
 ## Round 2 — expert round-1 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.
