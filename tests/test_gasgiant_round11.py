@@ -320,11 +320,16 @@ def test_forged_historical_annotation_without_provenance(tmp_path):
                 (json.dumps(d, sort_keys=True, separators=(",", ":")),
                  d["decision"], d["measured_gain"]))
     # even with reservations forged to match, provenance is missing
+    _bindings = gg._correctness_measurement_bindings(
+        gg.VerifiedExperiment.from_dict(d))
     for mid, mfp in gg._measurement_fingerprints(
             d["bench_rows"]).items():
-        con.execute("INSERT OR IGNORE INTO measurement_ids VALUES "
-                    "(?,?,?,?)", (mid, d["evidence_fingerprint"],
-                                  "forge1", mfp))
+        con.execute("INSERT OR IGNORE INTO measurement_ids "
+                    "(measurement_id, evidence_fingerprint, attempt_id,"
+                    " measurement_fingerprint, correctness_fingerprint)"
+                    " VALUES (?,?,?,?,?)",
+                    (mid, d["evidence_fingerprint"],
+                     "forge1", mfp, _bindings.get(mid)))
     con.execute("UPDATE learning_events SET identity_json=?",
                 (gg.ExperimentLedger._experiment_identity(
                     gg.VerifiedExperiment.from_dict(d)),))

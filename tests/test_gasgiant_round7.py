@@ -233,7 +233,7 @@ def _tamper(tmp_path, fn):
     lambda c: c.execute("UPDATE experiment_records SET ts=ts+1"),
     lambda c: c.execute("UPDATE experiment_records SET state='draft'"),
     lambda c: c.execute("DELETE FROM measurement_ids"),
-    lambda c: c.execute("INSERT INTO measurement_ids VALUES "
+    lambda c: c.execute("INSERT INTO measurement_ids (measurement_id, evidence_fingerprint, attempt_id, measurement_fingerprint) VALUES "
                         "('x','e','t1','f')"),
     lambda c: c.execute("UPDATE measurement_ids SET attempt_id='t2'"),
     lambda c: c.execute("UPDATE attempt_aliases SET identity_json='{}'"),
@@ -296,7 +296,7 @@ def test_policy_migration_old_db_replay(tmp_path, version):
     replayed = GasGiantBrain(db)  # must not brick
     assert replayed.area_attempts[KEY] == 1
     rec = ExperimentLedger(db).get("old1")
-    assert rec.policy_version == "gas-giant-verification/12"
+    assert rec.policy_version == "gas-giant-verification/13"
     assert rec.decision == "keep" and rec.measured_gain == pytest.approx(0.2)
     # migrated DB keeps working for new experiments
     assert submit(replayed, C, gain=0.3, attempt_id="new1").decision == "keep"

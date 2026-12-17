@@ -82,10 +82,10 @@ def test_durable_schema_version_set_and_stable(tmp_path):
     db = tmp_path / "b.db"
     brain = GasGiantBrain(db)
     submit(brain, C, gain=0.2, attempt_id="v1")
-    assert _sql(db, "PRAGMA user_version") == [(12,)]
-    assert ExperimentLedger.SCHEMA_VERSION == 12
+    assert _sql(db, "PRAGMA user_version") == [(13,)]
+    assert ExperimentLedger.SCHEMA_VERSION == 13
     GasGiantBrain(db)
-    assert _sql(db, "PRAGMA user_version") == [(12,)]
+    assert _sql(db, "PRAGMA user_version") == [(13,)]
 
 def test_schema_migration_atomic_on_corrupt_record(tmp_path):
     db = tmp_path / "b.db"
@@ -116,7 +116,7 @@ def test_schema_migration_backfills_attribution_and_version(tmp_path):
     _era_db(db, "gas-giant-verification/10")
     replayed = GasGiantBrain(db)
     assert replayed.area_attempts[KEY] == 1.0
-    assert _sql(db, "PRAGMA user_version") == [(12,)]
+    assert _sql(db, "PRAGMA user_version") == [(13,)]
     attr, = _sql(db, "SELECT attribution_json FROM learning_events")[0]
     assert json.loads(attr)["attempts"] == 1.0
     assert json.loads(attr)["gain"] == pytest.approx(0.2)
@@ -415,9 +415,11 @@ def test_prompt_tokens_hash_binding_and_parser():
         {**base, "prompt_tokens": toks, "measurement_id": "m1"},
         {**base, "prompt_token_hash": th, "measurement_id": "m2"},
         {**base, "prompt_tokens": [9], "measurement_id": "m3"}]))
-    assert len(rows) == 2  # m1+m2 same workload group, m3 separate
+    # m1+m2 same workload group; m3's token list contradicts
+    # n_prompt=4 (round-13 token-list consistency) and drops
+    assert len(rows) == 1
     fps = {r["workload_fingerprint"] for r in rows}
-    assert len(fps) == 2
+    assert len(fps) == 1
     assert any(r["workload"].get("prompt_token_hash") == th
                for r in rows)
 

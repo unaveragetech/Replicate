@@ -253,7 +253,7 @@ def test_reservation_tamper_not_laundered_by_migration(tmp_path):
     db, brain = _alias_setup(tmp_path)
     submit(brain, C, gain=0.3, attempt_id="other1")
     con = sqlite3.connect(db)
-    con.execute("INSERT INTO measurement_ids VALUES "
+    con.execute("INSERT INTO measurement_ids (measurement_id, evidence_fingerprint, attempt_id, measurement_fingerprint) VALUES "
                 "('m-forged', 'x', 'canon1', 'y')")
     con.commit(); con.close()
     with pytest.raises(ValueError, match="measurement"):

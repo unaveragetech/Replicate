@@ -60,6 +60,71 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 13 — expert round-12 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 12: 582/582 bundled, prior adversarial 249/323, new
+adversarial 6/15, round-11 harness 15/17 -- strongest so far.
+Verification policy bumped to `gas-giant-verification/13`
+(v5-v12 retained for migration), schema version 13.
+
+- Migration-path-independent learning: historical preservation
+  is recomputed from eligibility under the current policy on
+  every migration, never retained from an intermediate step.
+  Stepwise (v10 -> v11 -> current, preserved flag False) and
+  direct migration of the same evidence land on the same
+  outcome, attempts, gain and score. `_historical_learning`
+  likewise derives from eligibility + outcome identity, not
+  the preserved flag.
+- Round-6 audit reservation: pre-round-8 audit penalties
+  reserved their executions in their era; genuine era
+  reservations validate and persist through migration (absent
+  ones are rebuilt), the IDs cannot be reused for different
+  measurement records, and a corrected resubmission of the
+  same executions still learns.
+- Genuine migrated retry with complete identity: invariant
+  evidence identity plus explicit era-declaration comparison.
+  Absent-vs-complete declarations (plan, prompt token
+  list/hash, measurement IDs, correctness stamps/identity,
+  bench summary derivations, build identity, vocab/controlled
+  fields) resolve to the canonical record; explicit
+  contradictions on both sides (samples_complete, plan,
+  measurement IDs, stamps) remain different evidence.
+- Conflicting correctness artifacts per measurement ID:
+  `correctness_identity` carries per-arm measurement IDs
+  validated exactly, and reservations persist a
+  `correctness_fingerprint` binding each measurement ID to its
+  arm's correctness artifact. The same ID with a different
+  artifact is corrupt however identical the bench original;
+  baseline reuse with a new candidate execution stays legit.
+- Token-list consistency: prompt/generated/output token lists
+  whose length contradicts n_prompt/n_gen, or containing ids
+  at/above n_vocab, are contradictory evidence in the parser,
+  workload, plan, bench summary/originals and correctness
+  evidence -- never a separate workload.
+- Hardlinked DB lock identity: lock identity is the DB inode
+  (inode-derived lock name plus flock on the DB file itself),
+  so hardlinks -- including in other directories -- share one
+  lock with the real path and symlinks. Journal mode is DELETE,
+  not WAL (WAL sidecars are pathname-specific and break
+  hardlinked opens).
+- Schema version changed after open: version/shape are
+  revalidated on every ledger load and before every brain
+  ledger access; a lowered/raised version is relational
+  corruption and is never laundered back by a "migration".
+- Provenance outcome binding: pre-image outcome fields
+  (decision, gains, correctness, reason, policy version/
+  fingerprint/thresholds, historical fields) must equal the
+  historical outcome or derive under the pre-image policy;
+  tampering them while keeping core evidence intact raises.
+- Exact credited identities persisted: attribution carries
+  candidate/new/previously-credited/credited/consumed
+  execution identities (measurement ID + fingerprint), not
+  just counts, validated exactly on replay. Historical audit
+  penalty credits its executions without consuming them.
+
+31 new round-13 adversarial tests. Full suite: 615 passed.
+
 ## Round 12 — expert round-11 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.
