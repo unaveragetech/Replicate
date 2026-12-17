@@ -24,10 +24,31 @@ def main(argv=None):
     b = sub.add_parser("rollback", help="restore the last backed-up version")
     b.add_argument("target")
     sub.add_parser("model", help="decision-model info")
+    gg = sub.add_parser("gas-giant", help="Project Gas Giant: llama.cpp fork loop")
+    ggs = gg.add_subparsers(dest="gg_cmd", required=True)
+    ggs.add_parser("plan", help="brain-ranked optimization candidates")
+    gb = ggs.add_parser("bundle", help="build expert-loop bundle zip")
+    gb.add_argument("--round", type=int, default=0)
+    gb.add_argument("--include", nargs="*", default=[])
+    gb.add_argument("--benchmarks", default="{}")
+    gb.add_argument("--out", default=None)
     g = sub.add_parser("gui", help="launch the control panel")
     g.add_argument("target", nargs="?", default="demo/target.py")
     a = p.parse_args(argv)
 
+    if a.cmd == "gas-giant":
+        from .gasgiant import GasGiantBrain, build_bundle
+        if a.gg_cmd == "plan":
+            for score, c in GasGiantBrain().rank():
+                print(f"{score:6.3f}  {c.id:22s} [{c.area}] {c.title}")
+            return 0
+        if a.gg_cmd == "bundle":
+            out = a.out or f"gas-giant-round{a.round}-bundle.zip"
+            m = build_bundle(out, round_no=a.round, include=a.include,
+                             benchmarks=json.loads(a.benchmarks))
+            print(json.dumps({k: m[k] for k in
+                  ("bundle", "bundle_size", "bundle_sha256")}, indent=1))
+            return 0
     if a.cmd == "model":
         print(json.dumps(DecisionModel().info(), indent=1)); return 0
     if a.cmd == "gui":
