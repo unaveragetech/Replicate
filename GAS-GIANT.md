@@ -32,23 +32,58 @@ Rules, inherited from Copperhead: exact semantics or a loud decline,
 never silently wrong; measured wins only; a revert with evidence beats
 a fake speedup; every prior round's harness reruns unchanged.
 
-## Candidate catalogue (brain-ranked, round 0)
+## Candidate catalogue (expert order, round 1)
 
-| Candidate | Area | Mechanism |
-|---|---|---|
-| py-gguf-quant | python-tooling | `@cp.jit` on gguf-py quantize/dequantize loops |
-| py-tokenizer-bpe | python-tooling | `@cp.jit` on BPE merge loops (string work = Copperhead's best) |
-| build-flags | build | march/LTO/thread sweep, honest baseline hygiene |
-| rust-dequant-q4 | quant | forward-optimizer Rust Q4_0/Q8_0 dequant via FFI |
-| rust-rmsnorm | ggml-cpu | forward-optimizer Rust RMSNorm via FFI |
-| thread-scheduling | ggml-cpu | decode small-matmul chunking audit |
-| rust-softmax | ggml-cpu | Rust softmax rows |
-| rust-rope | ggml-cpu | Rust RoPE |
-| kv-cache-layout | kv | copy-elision audit (profile first) |
-| sampling-topk | sampling | fused top-k/top-p/min-p |
+| # | Candidate | Area | Mechanism |
+|---|---|---|---|
+| 1 | build-flags | build | march/LTO/thread sweep, honest baseline hygiene |
+| 2 | sampling-topk | sampling | fused top-k/top-p/min-p, single-pass partial selection |
+| 3 | thread-scheduling | ggml-cpu | decode small-matmul chunking audit |
+| 4 | rust-dequant-q4 | quant | forward-optimizer Rust Q4_0/Q8_0 dequant via FFI (no Python lists) |
+| 5 | kv-cache-layout | kv | copy-elision audit (profile first) |
+| 6 | rust-rmsnorm | ggml-cpu | forward-optimizer Rust RMSNorm via FFI |
+| 7 | rust-rope | ggml-cpu | Rust RoPE via FFI |
+| 8 | py-tokenizer-bpe | python-tooling | audit-only: profile before any Copperhead work |
+| 9 | rust-softmax | ggml-cpu | Rust softmax rows via FFI |
+| 10 | py-gguf-quant-audit | python-tooling | audit-only vs NumPy (see rejected) |
 
 Run `replicate gas-giant plan` for live scores; scores move as the
-ledger accumulates outcomes.
+ledger accumulates outcomes. Gains are tracked separately by kind
+(end-to-end tok/s vs tooling wall time) and never mixed.
+
+### Rejected honestly: Python-list kernels vs NumPy/ggml
+
+List-based rmsnorm/softmax/silu/dequant kernels lose to NumPy
+vectorization and ggml SIMD (round-0 evidence below); quantize Q8_0's
+3.14x was vs pure Python, and gguf-py is already NumPy — no claim vs
+NumPy. BPE pair-count declined at 0.88x. These are not candidates;
+Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
+gaps only. See `gasgiant.REJECTED`.
+
+## Round 1 prep — expert Revise fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; nothing was built or
+run inside the clone. Fixed in Replicate instead:
+
+- `compare_logits`: rejects NaN/inf/empty/ragged/shape-mismatch/
+  non-numeric/bool logits and invalid tolerances; argmax must match
+  (a flipped argmax is a different token, even inside tolerance).
+- `decide`: genuine-bool correctness, finite positive throughput,
+  threshold/noise validation, identical-workload requirement, noise
+  margin + stddev accounted before keep.
+- Q8_0 quantize: upstream-exact — float32 throughout, round-half-away
+  (C `roundf`, not banker's), zero block gives zero scale/quants,
+  stored scale is the f16 block value, trailing elements error.
+- Decision model: explicit attempts, fail_rate bounded [0,1],
+  gain kinds separate, corrupt/duplicate/null/NaN ledger lines dropped.
+- Parser/bundle: llama-bench null/NaN/duplicate/missing rows dropped;
+  bundle raises on missing/duplicate includes, strict-JSON benchmarks,
+  manifest hashes every entry except MANIFEST.json itself, default
+  bundle includes all tests.
+- Ready code (not run in fork): tiny GGUF generator
+  (`replicate/gguf_tiny.py`, deterministic, stdlib-only) and logits
+  harness (`replicate/logits_harness.py`,
+  `scripts/gas_giant_round1_prep.py`).
 
 ## Round 0 — control plane + kernel evidence (2026-12-17)
 

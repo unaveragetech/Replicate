@@ -37,14 +37,14 @@ def main(argv=None):
     a = p.parse_args(argv)
 
     if a.cmd == "gas-giant":
-        from .gasgiant import GasGiantBrain, build_bundle
+        from .gasgiant import GasGiantBrain, build_bundle, default_bundle_include
         if a.gg_cmd == "plan":
             for score, c in GasGiantBrain().rank():
                 print(f"{score:6.3f}  {c.id:22s} [{c.area}] {c.title}")
             return 0
         if a.gg_cmd == "bundle":
             out = a.out or f"gas-giant-round{a.round}-bundle.zip"
-            m = build_bundle(out, round_no=a.round, include=a.include,
+            m = build_bundle(out, round_no=a.round, include=a.include or default_bundle_include(),
                              benchmarks=json.loads(a.benchmarks))
             print(json.dumps({k: m[k] for k in
                   ("bundle", "bundle_size", "bundle_sha256")}, indent=1))

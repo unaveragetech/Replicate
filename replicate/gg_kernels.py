@@ -6,7 +6,21 @@ genuinely wins and where it must decline. Differential verification is
 exact/tolerance-checked; benchmarks are measured, never assumed.
 """
 from __future__ import annotations
-import math
+import math, struct
+
+def _f32(v):
+    return struct.unpack('<f', struct.pack('<f', float(v)))[0]
+
+def _f16(v):
+    return struct.unpack('<e', struct.pack('<e', float(v)))[0]
+
+def _round_away(v):
+    return math.floor(v + 0.5) if v >= 0 else math.ceil(v - 0.5)
+
+def _check_finite(vals, name):
+    for v in vals:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise ValueError(f'{name} contains non-finite/non-numeric value {v!r}')
 
 # ---- reference (pure Python, the upstream-truth stand-in) ----
 def rmsnorm_ref(x, w, eps=1e-5):
@@ -30,6 +44,9 @@ def rope_ref(x, pos, theta=10000.0):
 
 def dequant_q8_0_ref(scales, quants):
     """Q8_0: blocks of 32 int8 quants, one f16 scale per block (here float)."""
+    if len(quants) != len(scales) * 32:
+        raise ValueError(f"quants length {len(quants)} != scales*32 {len(scales)*32}")
+    _check_finite(scales, "scales")
     out = []
     for b, scale in enumerate(scales):
         base = b * 32
@@ -39,6 +56,12 @@ def dequant_q8_0_ref(scales, quants):
 
 def dequant_q4_0_ref(scales, packed):
     """Q4_0: blocks of 32, nibbles packed low/high, value=(nibble-8)*scale."""
+    if len(packed) != len(scales) * 16:
+        raise ValueError(f"packed length {len(packed)} != scales*16 {len(scales)*16}")
+    _check_finite(scales, "scales")
+    for byte in packed:
+        if isinstance(byte, bool) or not isinstance(byte, int) or not 0 <= byte <= 255:
+            raise ValueError(f"packed byte out of range: {byte!r}")
     out = []
     for b, scale in enumerate(scales):
         base = b * 16
@@ -54,14 +77,24 @@ def silu_ref(x):
     return [v / (1.0 + math.exp(-v)) for v in x]
 
 def quantize_q8_0_ref(x):
-    """gguf-py style tooling loop: per-block scale + int8 quants."""
+    """Upstream ggml quantize_row_q8_0 semantics, float32 throughout:
+    d = f32(amax/127), id = f32(1/d) or 0 when amax == 0 (zero scale,
+    all-zero quants), q = round-half-away-from-zero(f32(x*id)) — C
+    roundf, not Python banker's rounding. Stored scale is the f16
+    value upstream writes into the block. Trailing elements that do
+    not fill a 32-block are an error, never silently dropped."""
+    if len(x) % 32:
+        raise ValueError(f"length {len(x)} is not a multiple of 32 (trailing elements)")
+    _check_finite(x, "x")
     scales, quants = [], []
     for b in range(len(x) // 32):
-        block = x[b * 32:(b + 1) * 32]
-        amax = max(abs(v) for v in block) or 1.0
-        scale = amax / 127.0; scales.append(scale)
+        block = [_f32(v) for v in x[b * 32:(b + 1) * 32]]
+        amax = max(abs(v) for v in block)
+        d = _f32(amax / 127.0)
+        id_ = _f32(1.0 / d) if d != 0.0 else 0.0
+        scales.append(_f16(d))
         for v in block:
-            q = int(round(v / scale))
+            q = _round_away(_f32(v * id_))
             quants.append(max(-127, min(127, q)))
     return scales, quants
 
@@ -106,13 +139,20 @@ def copperhead_kernels(engine="auto", optimize=None):
             "dequant_q8_0": dequant_q8_0, "silu": silu}
 
 def copperhead_tooling_kernels():
-    """Tooling kernels where Copperhead measured wins (round 0):
-    quantize_q8_0 3.14x, dequant_q4_0 1.71x at n=262144 vs pure Python,
-    bit-exact. Float list kernels (rmsnorm etc.) measured losses —
-    conversion overhead; they stay reference-only until FFI path."""
+    """Tooling kernels where Copperhead measured wins vs pure Python
+    (round 0): quantize_q8_0 3.14x, dequant_q4_0 1.71x at n=262144.
+    Honest limit: these are Python-list kernels and lose to NumPy
+    vectorization — rejected as llama.cpp candidates (see
+    gasgiant.REJECTED); kept as reference/evidence only. Float list
+    kernels (rmsnorm etc.) measured losses too; reference-only.
+
+    quantize_q8_0 wrapper computes per-block f32 scale/id and f16
+    stored scale in Python (nb iterations), then the Copperhead kernel
+    does the 32-wide work: product of two f32 values is exact in f64,
+    so round-half-away in the kernel is upstream-exact."""
     import copperhead as cp
     @cp.jit(engine="auto", optimize="forward")
-    def dequant_q4_0(scales, packed):
+    def _dequant_q4_0(scales, packed):
         out = [0.0] * (len(scales) * 32)
         for b in range(len(scales)):
             scale = scales[b]; base = b * 16; ob = b * 32
@@ -122,22 +162,36 @@ def copperhead_tooling_kernels():
                 out[ob + 16 + i] = ((byte // 16) - 8) * scale
         return out
     @cp.jit(engine="auto", optimize="forward")
-    def quantize_q8_0(x):
-        nb = len(x) // 32; scales = [0.0] * nb; quants = [0] * (nb * 32)
+    def _quantize_blocks(x, ids):
+        nb = len(ids); quants = [0] * (nb * 32)
         for b in range(nb):
-            amax = 0.0
+            id_ = ids[b]
             for i in range(32):
-                v = x[b * 32 + i]
-                if v < 0: v = -v
-                if v > amax: amax = v
-            scale = amax / 127.0
-            if scale == 0.0: scale = 1.0 / 127.0
-            scales[b] = scale
-            for i in range(32):
-                v = x[b * 32 + i]
-                q = int(v / scale + 0.5) if v >= 0 else -int(-v / scale + 0.5)
+                v = x[b * 32 + i] * id_
+                q = int(v + 0.5) if v >= 0 else -int(-v + 0.5)
                 if q > 127: q = 127
                 if q < -127: q = -127
                 quants[b * 32 + i] = q
-        return scales, quants
+        return quants
+    def dequant_q4_0(scales, packed):
+        if len(packed) != len(scales) * 16:
+            raise ValueError(f"packed length {len(packed)} != scales*16 {len(scales)*16}")
+        _check_finite(scales, "scales")
+        for byte in packed:
+            if isinstance(byte, bool) or not isinstance(byte, int) or not 0 <= byte <= 255:
+                raise ValueError(f"packed byte out of range: {byte!r}")
+        return _dequant_q4_0(list(scales), list(packed))
+    def quantize_q8_0(x):
+        if len(x) % 32:
+            raise ValueError(f"length {len(x)} is not a multiple of 32 (trailing elements)")
+        _check_finite(x, "x")
+        xf = [_f32(v) for v in x]
+        scales, ids = [], []
+        for b in range(len(xf) // 32):
+            amax = max(abs(v) for v in xf[b * 32:(b + 1) * 32])
+            d = _f32(amax / 127.0)
+            ids.append(_f32(1.0 / d) if d != 0.0 else 0.0)
+            scales.append(_f16(d))
+        quants = _quantize_blocks(xf, ids) if ids else []
+        return scales, list(quants)
     return {"dequant_q4_0": dequant_q4_0, "quantize_q8_0": quantize_q8_0}
