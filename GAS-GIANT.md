@@ -60,6 +60,59 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 14 — expert round-13 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 13: 613/613 bundled, prior adversarial 261/338, new
+adversarial 8/14, migrations 15/15. Verification policy bumped to
+`gas-giant-verification/14` (v5-v13 retained for migration),
+schema version 14.
+
+- Baseline measurement prompt reassignment: reservations now
+  bind prompt identity (`measurement_ids.prompt_fingerprint`,
+  sha/id/token-hash of the execution's prompt). Reusing a
+  baseline (or candidate) measurement ID on a different prompt
+  is rejected in brain and ledger; era reservations bound no
+  prompt, a corrected resubmission supplements the binding and
+  it persists. Tampering with the bound prompt fingerprint is
+  relational corruption.
+- Migrated measurement ID swap: era declarations carry the
+  per-execution ID->record mapping in record order (not a
+  sorted ID set), so swapping IDs between executions is
+  different evidence, never an alias; one ID naming two
+  different originals fingerprints as a conflict marker instead
+  of silently overwriting; a stored reservation fingerprint
+  belonging to a different execution is an ID swap and raises
+  even during migration.
+- Conflicting token representations: prompt_tokens vs
+  token_ids and generated/output/completion tokens must agree
+  exactly wherever declared (parser, workload, plan, bench
+  rows/originals, correctness evidence), and declared token
+  hashes must hash the list they name.
+- Empty token list on a zero phase: `prompt_tokens: []` with
+  `n_prompt=0` (decode-only) and `generated_tokens: []` with
+  `n_gen=0` (prefill-only) are valid evidence with a real
+  prompt identity (hash of `[]`); empty against a positive or
+  undeclared count still contradicts.
+- Historical correction metadata supplement provenance:
+  era declarations in the migration-provenance pre-image
+  (prompt identity, per-execution measurement mapping, plan,
+  correctness identity, build identity) must be carried
+  identically by the migrated record; supplemented metadata
+  (absent pre, present post) is a correction supplement,
+  different/absent-post metadata is provenance tamper.
+- Attribution learning policy versioning: persisted
+  attribution carries `learning_policy_version` +
+  fingerprint + historical policy version; historical outcomes
+  teach under their historical policy thresholds. Stored
+  attribution rewrites during migration only when absent or
+  legacy/policy-native equivalent (recomputed exactly under
+  the policy it was written under, against pre- or
+  post-migration record) -- tampered attribution in a
+  migrating DB raises instead of being laundered.
+
+25 new round-14 adversarial tests. Full suite: 638 passed.
+
 ## Round 13 — expert round-12 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.

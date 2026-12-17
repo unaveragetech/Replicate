@@ -306,7 +306,7 @@ def test_round5_db_migration_fingerprint(tmp_path):
     # with a prior-policy record is migration, not tamper.
     replayed = GasGiantBrain(db)
     got = ExperimentLedger(db).get("old5")
-    assert got.policy_version == "gas-giant-verification/13"
+    assert got.policy_version == "gas-giant-verification/14"
     assert got.decision == "keep", got.reason
     assert replayed.area_attempts[KEY] == 1
     # migrated DB keeps working

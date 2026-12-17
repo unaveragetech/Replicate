@@ -41,6 +41,78 @@ DECISIONS = ("keep", "revert")
 # Immutable (MappingProxyType): mutating the policy in-process to
 # loosen tolerances is impossible; assignment raises TypeError.
 VERIFICATION_POLICY = MappingProxyType({
+    "version": "gas-giant-verification/14",
+    "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
+    "min_gain": 0.01, "noise_margin": 0.0,
+    "min_samples_per_arm": 3,
+    "require_bench_rows": True, "require_model_sha256": True,
+    "require_measurement_ids": True,
+    "require_treatment_build_identity": True,
+    "require_original_bench_artifacts": True,
+    "strict_all_original_records": True,
+    "per_execution_measurement_identity": True,
+    "plan_treatment_values_enforced": True,
+    "learning_keyed_measurement_set": True,
+    "valid_losses_reserve_measurements": True,
+    "malformed_audit_no_ranking_penalty": True,
+    "plan_flags_execution_evidence": True,
+    "controlled_workload_fields_required": True,
+    "per_execution_learning_credit": True,
+    "evidence_identity_includes_candidate_fields": True,
+    "malformed_vocab_audit_only": True,
+    "plan_flat_treatment_enforced": True,
+    "unplanned_treatment_contradiction_enforced": True,
+    "corrupted_audit_record_raises": True,
+    "historical_migration_learning_preserved": True,
+    "historical_outcome_evidence_bound": True,
+    "historical_assertion_no_reward": True,
+    "alias_migration_identity_bound": True,
+    "fresh_execution_performance_credit": True,
+    "concurrent_commit_locking": True,
+    "migration_complete_5_6_7_8_9": True,
+    "transactional_learning_events": True,
+    "durable_learning_cursor": True,
+    "unified_brain_ledger_lock": True,
+    "migrated_alias_identity": True,
+    "samples_ns_fresh_credit": True,
+    "noise_rejected_learning_failure": True,
+    "historical_provenance_required": True,
+    "execution_evidence_binding": True,
+    "observed_treatment_flags_required": True,
+    "prompt_identity_binding": True,
+    "migration_round5_success_round6_audit": True,
+    "atomic_schema_migration": True,
+    "durable_schema_version": True,
+    "version_independent_experiment_identity": True,
+    "canonical_db_lock_identity": True,
+    "export_lock_protection": True,
+    "relational_corruption_strict": True,
+    "prompt_token_hash_required": True,
+    "correctness_artifact_identity_separate": True,
+    "brain_learn_alias_truthful": True,
+    "learning_attribution_persisted": True,
+    "round6_audit_migration": True,
+    "migration_path_independent_learning": True,
+    "round6_audit_reservation": True,
+    "genuine_migrated_retry_complete_identity": True,
+    "correctness_measurement_identity": True,
+    "token_list_consistency": True,
+    "hardlinked_db_lock_identity": True,
+    "schema_version_after_open_guard": True,
+    "provenance_outcome_binding": True,
+    "credited_identities_persisted": True,
+    "baseline_prompt_identity_reservation": True,
+    "per_execution_measurement_mapping": True,
+    "token_representation_consistency": True,
+    "empty_token_zero_phase": True,
+    "provenance_supplement_binding": True,
+    "attribution_policy_versioning": True,
+})
+# Prior fixed policies, retained ONLY so an old ledger can be validated
+# under the rules it was written with and then migrated (re-derived
+# under the current policy) on replay. New drafts always use current.
+_PRIOR_POLICIES = {
+    "gas-giant-verification/13": MappingProxyType({
     "version": "gas-giant-verification/13",
     "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
     "min_gain": 0.01, "noise_margin": 0.0,
@@ -101,11 +173,7 @@ VERIFICATION_POLICY = MappingProxyType({
     "schema_version_after_open_guard": True,
     "provenance_outcome_binding": True,
     "credited_identities_persisted": True,
-})
-# Prior fixed policies, retained ONLY so an old ledger can be validated
-# under the rules it was written with and then migrated (re-derived
-# under the current policy) on replay. New drafts always use current.
-_PRIOR_POLICIES = {
+    }),
     "gas-giant-verification/12": MappingProxyType({
         "version": "gas-giant-verification/12",
         "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
@@ -915,33 +983,32 @@ def _era_declarations(rec):
                           "flash_attn"):
                     put(f"bench:{arm}:workload:{k}", rw.get(k))
             records = row.get("records") or []
+            # Per-execution ID->record mapping, in record order:
+            # a sorted ID set cannot tell m-a on the fast record
+            # from m-a swapped onto the slow one, and a migrated
+            # retry with swapped IDs is different evidence.
             rec_mids, rec_hashes, rec_builds, rec_exes = [], [], [], []
             for rec_d in records:
                 if not isinstance(rec_d, dict):
+                    rec_mids.append(None); rec_hashes.append(None)
+                    rec_builds.append(None); rec_exes.append(None)
                     continue
-                nid = _record_measurement_id(rec_d)
-                if nid is not None:
-                    rec_mids.append(nid)
+                rec_mids.append(_record_measurement_id(rec_d))
                 _sha, _pid, _th = _prompt_identity(rec_d)
-                if _th is not None:
-                    rec_hashes.append(_th)
-                if rec_d.get("build_commit") is not None:
-                    rec_builds.append(rec_d["build_commit"])
-                if rec_d.get("executable_sha256") is not None:
-                    rec_exes.append(
-                        str(rec_d["executable_sha256"]).lower())
-            if rec_mids:
-                era[f"bench:{arm}:record_measurement_ids"] = \
-                    sorted(rec_mids)
-            if rec_hashes:
+                rec_hashes.append(_th)
+                rec_builds.append(rec_d.get("build_commit"))
+                _exe = rec_d.get("executable_sha256")
+                rec_exes.append(str(_exe).lower()
+                                if isinstance(_exe, str) else _exe)
+            if any(x is not None for x in rec_mids):
+                era[f"bench:{arm}:record_measurement_ids"] = rec_mids
+            if any(x is not None for x in rec_hashes):
                 era[f"bench:{arm}:record_prompt_token_hashes"] = \
-                    sorted(set(rec_hashes))
-            if rec_builds:
-                era[f"bench:{arm}:record_build_commits"] = \
-                    sorted(set(rec_builds))
-            if rec_exes:
-                era[f"bench:{arm}:record_executable_sha256"] = \
-                    sorted(set(rec_exes))
+                    rec_hashes
+            if any(x is not None for x in rec_builds):
+                era[f"bench:{arm}:record_build_commits"] = rec_builds
+            if any(x is not None for x in rec_exes):
+                era[f"bench:{arm}:record_executable_sha256"] = rec_exes
     logits = d.get("logits") or {}
     if isinstance(logits, dict):
         for k in ("model_sha256", "seed", "prompt_sha256",
@@ -1198,6 +1265,7 @@ class GasGiantBrain:
         # remain free for a later accepted experiment.
         measurements = _measurement_fingerprints(rec.bench_rows)
         correctness_bindings = _correctness_measurement_bindings(rec)
+        prompt_bindings = _measurement_prompt_bindings(rec)
         # Attribution is the single shared computation: the ledger
         # persists exactly this in the durable learning event.
         attr, candidate_executions, _new = _learning_attribution(
@@ -1210,12 +1278,17 @@ class GasGiantBrain:
         if reserves:
             for m, mfp in measurements.items():
                 seen = self._measurement_seen.get(m)
-                want = (mfp, correctness_bindings.get(m))
-                if seen is not None and seen != want:
+                want = (mfp, correctness_bindings.get(m),
+                        prompt_bindings.get(m))
+                if seen is not None and (
+                        seen[0] != want[0] or seen[1] != want[1]
+                        or _prompt_bindings_conflict(seen[2], want[2])):
                     raise ValueError(
                         f"measurement_id {m!r} already used for a "
-                        "different measurement record or conflicting "
-                        "correctness artifact (global reuse)")
+                        "different measurement record, conflicting "
+                        "correctness artifact, or a different prompt "
+                        "identity (global reuse; prompt reassignment "
+                        "is not baseline reuse)")
         # compute before mutating, so a bad record changes nothing
         key = (rec.area, rec.gain_kind)
         gain_entry = None
@@ -1231,8 +1304,12 @@ class GasGiantBrain:
             self._candidate_executions_credited |= candidate_executions
         if reserves:
             for m, mfp in measurements.items():
+                _seen = self._measurement_seen.get(m)
+                _pfp = prompt_bindings.get(m)
+                if _pfp is None and _seen is not None:
+                    _pfp = _seen[2]  # supplemented binding persists
                 self._measurement_seen[m] = (
-                    mfp, correctness_bindings.get(m))
+                    mfp, correctness_bindings.get(m), _pfp)
         if attr["attempts"]:
             self.area_attempts[key] = \
                 self.area_attempts.get(key, 0.0) + attr["attempts"]
@@ -1696,7 +1773,14 @@ def _token_list_problems(d, context=None):
     list whose length contradicts n_prompt, or any token id at or
     beyond n_vocab, is contradictory evidence. Context (the
     experiment workload) supplies n_prompt/n_gen/n_vocab when the
-    descriptor carrying the list does not declare them itself."""
+    descriptor carrying the list does not declare them itself.
+
+    Every representation of the same phase must agree exactly:
+    prompt_tokens vs token_ids, generated/output/completion
+    tokens among themselves, and any declared token hash vs the
+    list it names. An empty list is valid evidence exactly when
+    its phase count is zero (decode-only / prefill-only); empty
+    against a positive or undeclared count contradicts."""
     problems = []
     if not isinstance(d, (dict, MappingProxyType)):
         return problems
@@ -1713,15 +1797,24 @@ def _token_list_problems(d, context=None):
             else:
                 vocab = vals[0]
             break
-    for field_name, count_field in _TOKEN_LIST_FIELDS.items():
+    fields = dict(_TOKEN_LIST_FIELDS)
+    fields["token_ids"] = "n_prompt"  # bare token_ids = prompt evidence
+    valid = {}
+    for field_name, count_field in fields.items():
         toks = d.get(field_name)
         if toks is None:
             continue
-        if not isinstance(toks, (list, tuple)) or not toks or any(
+        declared = d.get(count_field, ctx.get(count_field))
+        if not isinstance(toks, (list, tuple)) or any(
                 type(x) is not int or x < 0 for x in toks):
             problems.append(f"{field_name} is not a valid token id list")
             continue
-        declared = d.get(count_field, ctx.get(count_field))
+        if not toks and declared != 0:
+            problems.append(
+                f"{field_name} is empty but {count_field}={declared!r} "
+                "is not zero (empty token list only on a zero phase)")
+            continue
+        valid[field_name] = list(toks)
         if type(declared) is int and len(toks) != declared:
             problems.append(
                 f"{field_name} length {len(toks)} contradicts "
@@ -1729,22 +1822,42 @@ def _token_list_problems(d, context=None):
         if vocab is not None and any(x >= vocab for x in toks):
             problems.append(
                 f"{field_name} contains token id >= n_vocab={vocab}")
-    # A bare token_ids list is prompt evidence when n_prompt is
-    # declared; its ids are always vocab-bound.
-    toks = d.get("token_ids")
-    if toks is not None:
-        if not isinstance(toks, (list, tuple)) or not toks or any(
-                type(x) is not int or x < 0 for x in toks):
-            problems.append("token_ids is not a valid token id list")
-        else:
-            declared = d.get("n_prompt", ctx.get("n_prompt"))
-            if type(declared) is int and len(toks) != declared:
-                problems.append(
-                    f"token_ids length {len(toks)} contradicts "
-                    f"n_prompt={declared}")
-            if vocab is not None and any(x >= vocab for x in toks):
-                problems.append(
-                    f"token_ids contains token id >= n_vocab={vocab}")
+    # conflicting representations of one phase
+    for phase, names in (("prompt", ("prompt_tokens", "token_ids")),
+                         ("generated", ("generated_tokens",
+                                        "output_tokens",
+                                        "completion_tokens"))):
+        present = [(n, valid[n]) for n in names if n in valid]
+        if len(present) > 1 and any(
+                toks != present[0][1] for _n, toks in present[1:]):
+            problems.append(
+                f"{phase} token representations contradict: "
+                + ", ".join(n for n, _t in present)
+                + " name different token lists")
+    # declared token hashes must hash the list they name
+    for hash_field, names in (
+            ("prompt_token_hash", ("prompt_tokens", "token_ids")),
+            ("generated_token_hash", ("generated_tokens",
+                                      "output_tokens",
+                                      "completion_tokens")),
+            ("output_token_hash", ("output_tokens",
+                                   "generated_tokens",
+                                   "completion_tokens")),
+            ("completion_token_hash", ("completion_tokens",
+                                       "generated_tokens",
+                                       "output_tokens"))):
+        declared_hash = d.get(hash_field)
+        if declared_hash is None:
+            continue
+        for n in names:
+            if n in valid:
+                computed = hashlib.sha256(json.dumps(
+                    valid[n], separators=(",", ":")).encode()).hexdigest()
+                if not isinstance(declared_hash, str) or \
+                        declared_hash.lower() != computed:
+                    problems.append(
+                        f"{hash_field} contradicts {n} token list")
+                break
     return problems
 
 def parse_llama_bench(text, *, strict=False) -> list[dict]:
@@ -1879,7 +1992,7 @@ def parse_llama_bench(text, *, strict=False) -> list[dict]:
             continue  # token list contradicts n_prompt/n_gen/n_vocab
         if r.get("prompt_tokens") is not None:
             _toks = r["prompt_tokens"]
-            if not isinstance(_toks, list) or not _toks or any(
+            if not isinstance(_toks, list) or any(
                     type(x) is not int or x < 0 for x in _toks):
                 continue
             _th = hashlib.sha256(json.dumps(
@@ -2624,7 +2737,14 @@ def _measurement_fingerprints(bench_rows):
                                    separators=(",", ":"))
             except (ValueError, TypeError):
                 continue
-            out[nid] = hashlib.sha256(canon.encode()).hexdigest()
+            _fp = hashlib.sha256(canon.encode()).hexdigest()
+            if nid in out and out[nid] != _fp:
+                # One ID naming two different original records in
+                # the same evidence: never silently overwrite --
+                # a conflict marker no reservation can match.
+                out[nid] = "conflicting-measurement-records"
+            else:
+                out[nid] = _fp
         if not records:
             for nid in _measurement_ids_of(row):
                 body = {k: row.get(k) for k in
@@ -3015,8 +3135,8 @@ def _prompt_identity(d):
             return "contradictory", d.get("prompt_id"), None
         sha = text_sha
     token_hash = d.get("prompt_token_hash")
-    toks = d.get("prompt_tokens")
-    if isinstance(toks, (list, tuple)) and toks and all(
+    toks = d.get("prompt_tokens", d.get("token_ids"))
+    if isinstance(toks, (list, tuple)) and all(
             type(x) is int and x >= 0 for x in toks):
         computed = hashlib.sha256(json.dumps(
             list(toks), separators=(",", ":")).encode()).hexdigest()
@@ -3129,6 +3249,62 @@ def _correctness_measurement_bindings(rec):
             else:
                 out[mid] = binding
     return out
+
+def _prompt_identity_fingerprint(d):
+    """Fingerprint of prompt identity declared by a descriptor,
+    or None when it declares none (era evidence). Contradictory
+    declarations fingerprint as a conflict marker."""
+    sha, pid, th = _prompt_identity(d)
+    if sha == "contradictory" or th == "contradictory":
+        return "contradictory-prompt-identity"
+    if sha is None and pid is None and th is None:
+        return None
+    canon = json.dumps([sha, pid, th], separators=(",", ":"))
+    return hashlib.sha256(canon.encode()).hexdigest()
+
+def _measurement_prompt_bindings(rec):
+    """measurement_id -> prompt identity fingerprint bound to
+    that execution. The bench original is the execution record;
+    row workload / experiment workload supply identity only when
+    the original declares none. Era executions bind None -- a
+    corrected modern resubmission supplements the binding, and
+    once bound, the ID cannot be reassigned to another prompt
+    (baseline reuse on a different prompt is not reuse)."""
+    out = {}
+    if not isinstance(rec.bench_rows, (dict, MappingProxyType)):
+        return out
+    workload_fp = _prompt_identity_fingerprint(rec.workload)
+    for arm in ("baseline", "candidate"):
+        row = _thaw(rec.bench_rows.get(arm)) if isinstance(
+            rec.bench_rows.get(arm), (dict, MappingProxyType)) else {}
+        if not isinstance(row, dict):
+            continue
+        row_fp = _prompt_identity_fingerprint(row.get("workload"))
+        records = row.get("records") if isinstance(
+            row.get("records"), list) else []
+        seen = set()
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            mid = _record_measurement_id(record)
+            if mid is None:
+                continue
+            seen.add(mid)
+            fp = _prompt_identity_fingerprint(record)
+            if fp is None:
+                fp = row_fp if row_fp is not None else workload_fp
+            if mid in out and out[mid] is not None and fp is not None \
+                    and out[mid] != fp:
+                out[mid] = "conflicting-prompt-identities"
+            elif out.get(mid) is None:
+                out[mid] = fp
+        for mid in _measurement_ids_of(row):
+            if mid not in seen and mid not in out:
+                out[mid] = row_fp if row_fp is not None else workload_fp
+    return out
+
+def _prompt_bindings_conflict(a, b):
+    return a is not None and b is not None and a != b
 
 def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
                        treatment, timing_samples, bench_rows, plan=None,
@@ -3619,7 +3795,8 @@ _HISTORICAL_VERSIONS = ("gas-giant-verification/5",
                         "gas-giant-verification/9",
                         "gas-giant-verification/10",
                         "gas-giant-verification/11",
-                        "gas-giant-verification/12")
+                        "gas-giant-verification/12",
+                        "gas-giant-verification/13")
 
 def _historical_policy(rec):
     version = getattr(rec, "historical_policy_version", None)
@@ -3771,7 +3948,9 @@ def _evidence_fingerprint(workload_fp, treatment_fp, logits, samples,
                        separators=(",", ":"))
     return hashlib.sha256(canon.encode()).hexdigest()
 
-def _learning_attribution(rec, credited_executions, evidence_seen):
+def _learning_attribution(rec, credited_executions, evidence_seen,
+                          _force_policy=None, _force_historical=None,
+                          _force_evidence_policy=None):
     """Deterministic learning attribution for one committed record,
     given the executions/evidence credited by earlier records in
     insertion order. This is the single computation both the brain
@@ -3791,9 +3970,27 @@ def _learning_attribution(rec, credited_executions, evidence_seen):
         and known.gain_kind == rec.gain_kind
         and (rec.effort is None
              or float(rec.effort) == float(known.effort)))
-    audit_only = _audit_only(rec)
-    historical = _historical_learning(rec)
+    historical = (_historical_learning(rec)
+                  if _force_historical is None else _force_historical)
+    # Learning is versioned by the policy whose rules produced
+    # it: a historical outcome teaches under its historical
+    # policy (thresholds included), never silently reinterpreted
+    # under whatever policy is current at replay time.
+    learning_policy = (_force_policy if _force_policy is not None
+                       else _historical_policy(rec) if historical
+                       else VERIFICATION_POLICY)
+    _evidence_policy = (_force_evidence_policy
+                        if _force_evidence_policy is not None
+                        else learning_policy)
+    audit_only = (not _evidence_complete(rec, _evidence_policy)
+                  and not historical)
     attr = {
+        "learning_policy_version": learning_policy["version"],
+        "learning_policy_fingerprint":
+            verification_policy_fingerprint(learning_policy),
+        "historical_policy_version": (
+            getattr(rec, "historical_policy_version", None)
+            if _force_historical is None else None),
         "attempt_id": rec.attempt_id, "candidate": rec.candidate,
         "area": rec.area, "gain_kind": rec.gain_kind,
         "evidence_fingerprint": rec.evidence_fingerprint,
@@ -3823,7 +4020,11 @@ def _learning_attribution(rec, credited_executions, evidence_seen):
         "credited_execution_identities": [],
         "consumed_execution_identities": [],
         "consume_credit": False,
-        "reserves_measurements": bool(_reserves_measurements(rec)),
+        "reserves_measurements": bool(
+            _reserves_measurements(rec)
+            if _force_historical is None else
+            rec.decision == "keep" or
+            _evidence_complete(rec, _evidence_policy)),
     }
     if attr["duplicate_evidence"] or not ranking_eligible or audit_only:
         return attr, candidate_executions, new_executions
@@ -3844,15 +4045,15 @@ def _learning_attribution(rec, credited_executions, evidence_seen):
             correctness_ok=True,
             baseline_tok_s=float(rec.baseline_tok_s),
             candidate_tok_s=fresh_stats[1],
-            min_gain=VERIFICATION_POLICY["min_gain"],
-            noise_margin=VERIFICATION_POLICY["noise_margin"],
+            min_gain=learning_policy["min_gain"],
+            noise_margin=learning_policy["noise_margin"],
             baseline_workload=_thaw(rec.workload),
             candidate_workload=_thaw(rec.workload),
             baseline_stddev=float(rec.baseline_stddev),
             candidate_stddev=fresh_stats[2])
         failed = gate["decision"] == "revert"
     elif fresh_gain is not None:
-        failed = fresh_gain < VERIFICATION_POLICY["min_gain"] \
+        failed = fresh_gain < learning_policy["min_gain"] \
             or rec.decision == "revert"
     else:
         failed = rec.decision == "revert"
@@ -4536,7 +4737,7 @@ class ExperimentLedger:
     Records written under a prior fixed policy are validated under
     that policy, then migrated: re-derived under the current policy
     and rewritten, so an old database replays instead of bricking."""
-    SCHEMA_VERSION = 13
+    SCHEMA_VERSION = 14
     _TABLE_ORDER = ("experiment_records", "logits_artifacts",
                     "bench_artifacts", "measurement_ids",
                     "attempt_aliases", "learning_events",
@@ -4550,7 +4751,7 @@ class ExperimentLedger:
         "bench_artifacts": {"sha256", "canonical_json"},
         "measurement_ids": {"measurement_id", "evidence_fingerprint",
             "attempt_id", "measurement_fingerprint",
-            "correctness_fingerprint"},
+            "correctness_fingerprint", "prompt_fingerprint"},
         "attempt_aliases": {"attempt_id", "canonical_attempt_id",
             "identity_json"},
         "learning_events": {"seq", "attempt_id",
@@ -4565,7 +4766,8 @@ class ExperimentLedger:
         "experiment_records": {"workload_fingerprint",
             "treatment_fingerprint", "state", "evidence_fingerprint"},
         "measurement_ids": {"measurement_fingerprint",
-                            "correctness_fingerprint"},
+                            "correctness_fingerprint",
+                            "prompt_fingerprint"},
         "learning_events": {"attribution_json"},
     }
     def __init__(self, path):
@@ -4702,7 +4904,8 @@ class ExperimentLedger:
                         evidence_fingerprint TEXT NOT NULL,
                         attempt_id TEXT NOT NULL,
                         measurement_fingerprint TEXT,
-                        correctness_fingerprint TEXT)"""),
+                        correctness_fingerprint TEXT,
+                        prompt_fingerprint TEXT)"""),
                     ("attempt_aliases", """CREATE TABLE IF NOT EXISTS
                         attempt_aliases (attempt_id TEXT PRIMARY KEY,
                         canonical_attempt_id TEXT NOT NULL,
@@ -4734,6 +4937,10 @@ class ExperimentLedger:
                     con.execute("ALTER TABLE measurement_ids ADD "
                                 "COLUMN correctness_fingerprint TEXT")
                     self._added_columns.add("correctness_fingerprint")
+                if "prompt_fingerprint" not in mcols:
+                    con.execute("ALTER TABLE measurement_ids ADD "
+                                "COLUMN prompt_fingerprint TEXT")
+                    self._added_columns.add("prompt_fingerprint")
                 ecols = {r[1] for r in con.execute(
                     "PRAGMA table_info(learning_events)")}
                 if "attribution_json" not in ecols:
@@ -4962,17 +5169,29 @@ class ExperimentLedger:
             if not _reserves_measurements(rec):
                 continue
             bindings = _correctness_measurement_bindings(rec)
+            prompts = _measurement_prompt_bindings(rec)
             for mid, mfp in _measurement_fingerprints(rec.bench_rows).items():
                 cfp = bindings.get(mid)
-                if mid in expected and (expected[mid][0] != mfp
-                                        or expected[mid][3] != cfp):
+                pfp = prompts.get(mid)
+                if mid in expected and (
+                        expected[mid][0] != mfp
+                        or expected[mid][3] != cfp
+                        or _prompt_bindings_conflict(
+                            expected[mid][4], pfp)):
                     raise ValueError(
                         f"measurement_id {mid!r} reserved for two "
-                        "different measurement records or conflicting "
-                        "correctness artifacts (relational)")
-                expected.setdefault(
-                    mid, (mfp, rec.evidence_fingerprint,
-                          rec.attempt_id, cfp))
+                        "different measurement records, conflicting "
+                        "correctness artifacts, or different prompt "
+                        "identities (relational)")
+                if mid in expected:
+                    if expected[mid][4] is None and pfp is not None:
+                        # Correction supplement: era reservation
+                        # bound no prompt; the corrected record
+                        # supplements it and the binding persists.
+                        expected[mid] = (*expected[mid][:4], pfp)
+                else:
+                    expected[mid] = (mfp, rec.evidence_fingerprint,
+                                     rec.attempt_id, cfp, pfp)
         return expected
 
     def _load_all(self, con):
@@ -5206,11 +5425,11 @@ class ExperimentLedger:
         # measurement reservations: exact relational match, rebuilt
         # only on schema/policy migration
         expected = self._expected_reservations(recs)
-        actual = {mid: (mfp, efp, aid, cfp)
-                  for mid, efp, aid, mfp, cfp in con.execute(
+        actual = {mid: (mfp, efp, aid, cfp, pfp)
+                  for mid, efp, aid, mfp, cfp, pfp in con.execute(
             "SELECT measurement_id, evidence_fingerprint, attempt_id,"
-            " measurement_fingerprint, correctness_fingerprint"
-            " FROM measurement_ids")}
+            " measurement_fingerprint, correctness_fingerprint,"
+            " prompt_fingerprint FROM measurement_ids")}
         if migrated_any or self._schema_migrated:
             # Rebuild is bound to evidence, not a laundering step:
             # stored reservations must already agree with the
@@ -5239,12 +5458,43 @@ class ExperimentLedger:
                     if not _pre_reserves(r):
                         continue
                     _bindings = _correctness_measurement_bindings(r)
+                    _prompts = _measurement_prompt_bindings(r)
                     for mid, mfp in _measurement_fingerprints(
                             r.bench_rows).items():
-                        expected_pre.setdefault(
-                            mid, (mfp, r.evidence_fingerprint,
-                                  r.attempt_id, _bindings.get(mid)))
-                for mid, (mfp, efp, aid, cfp) in actual.items():
+                        _pfp = _prompts.get(mid)
+                        if mid in expected_pre:
+                            if expected_pre[mid][4] is None and \
+                                    _pfp is not None:
+                                expected_pre[mid] = (
+                                    *expected_pre[mid][:4], _pfp)
+                        else:
+                            expected_pre[mid] = (
+                                mfp, r.evidence_fingerprint,
+                                r.attempt_id, _bindings.get(mid), _pfp)
+                # Per-execution mapping: a stored fingerprint that
+                # belongs to a DIFFERENT execution is an ID swap,
+                # however the migration allowances below read.
+                _all_expected = {}
+                for _src in (expected_pre, expected):
+                    for _mid, _e in _src.items():
+                        _all_expected.setdefault(_mid, []).append(_e)
+                for mid, (mfp, efp, aid, cfp, pfp) in actual.items():
+                    for _idx, _label in (
+                            (0, "measurement"), (3, "correctness")):
+                        _stored = (mfp, cfp)[_idx == 3]
+                        if _stored is None:
+                            continue
+                        _own = {e[_idx] for e in
+                                _all_expected.get(mid, [])}
+                        _other = {e[_idx] for _m, _es in
+                                  _all_expected.items() if _m != mid
+                                  for e in _es}
+                        if _stored not in _own and _stored in _other:
+                            raise ValueError(
+                                f"measurement_id {mid!r} reservation "
+                                f"{_label} fingerprint belongs to a "
+                                "different execution (measurement ID "
+                                "swap, relational)")
                     options = [e for e in (expected_pre.get(mid),
                                            expected.get(mid)) if e]
                     if not options:
@@ -5264,7 +5514,11 @@ class ExperimentLedger:
                             (cfp == e[3] or aid in migrated_ids or (
                                 cfp is None and
                                 "correctness_fingerprint"
-                                in self._added_columns))
+                                in self._added_columns)) and
+                            (pfp == e[4] or pfp is None or
+                             aid in migrated_ids or
+                             getattr(self, "_schema_migrating",
+                                     False))
                             for e in options):
                         raise ValueError(
                             f"measurement_id {mid!r} reservation "
@@ -5294,13 +5548,14 @@ class ExperimentLedger:
                             f"measurement_id {mid!r} reservation "
                             "missing (relational)")
             con.execute("DELETE FROM measurement_ids")
-            for mid, (mfp, efp, aid, cfp) in expected.items():
+            for mid, (mfp, efp, aid, cfp, pfp) in expected.items():
                 con.execute(
                     "INSERT INTO measurement_ids (measurement_id,"
                     " evidence_fingerprint, attempt_id,"
                     " measurement_fingerprint,"
-                    " correctness_fingerprint) VALUES (?,?,?,?,?)",
-                    (mid, efp, aid, mfp, cfp))
+                    " correctness_fingerprint, prompt_fingerprint)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (mid, efp, aid, mfp, cfp, pfp))
             self._schema_migrated = False
         elif actual != expected:
             raise ValueError(
@@ -5372,21 +5627,25 @@ class ExperimentLedger:
         for rec in recs:
             _attr, _cand_exec, _new_exec = _learning_attribution(
                 rec, _credited, _evidence_seen)
-            _attributions.append(_attr)
+            _attributions.append(
+                (_attr, rec, set(_credited), set(_evidence_seen)))
             if _attr["consume_credit"]:
                 _credited |= _cand_exec
             _evidence_seen.add(rec.evidence_fingerprint)
         events = []
         _pending_attribution = []
-        for (seq, aid, efp, identity, attribution), rec, attr in \
+        for (seq, aid, efp, identity, attribution), rec, \
+                (attr, _rec_ctx, _credited_ctx, _seen_ctx) in \
                 zip(event_rows, recs, _attributions):
             want_identity = self._experiment_identity(rec)
             want_attribution = _attribution_json(attr)
             # validated after provenance (below): a forged
             # historical record must report provenance corruption,
             # not an attribution mismatch it also causes
+            _pre_by_aid = {r.attempt_id: r for r in pre_recs}
             _pending_attribution.append(
-                (aid, attribution, want_attribution))
+                (aid, attribution, want_attribution, rec,
+                 _credited_ctx, _seen_ctx, _pre_by_aid.get(aid)))
             if identity != want_identity or \
                     efp != rec.evidence_fingerprint:
                 _legacy_same = False
@@ -5500,6 +5759,26 @@ class ExperimentLedger:
                     f"migration provenance pre-identity for "
                     f"{rec.attempt_id!r} contradicts record evidence "
                     "(corrupt provenance, relational)")
+            # Supplement metadata binding: era declarations in
+            # the pre-image (prompt identity, per-execution
+            # measurement mapping, plan, correctness identity,
+            # build identity) must be carried identically by the
+            # migrated record. Metadata supplemented after the
+            # era (absent pre, present post) is a correction
+            # supplement; metadata present pre but different or
+            # absent post is tampering the core identity --
+            # which normalizes declarations away -- cannot see.
+            if pre_id != want_post:
+                _pre_decl = _era_declarations(pre_d)
+                _post_decl = _era_declarations(rec)
+                _decl_bad = [k for k, v in _pre_decl.items()
+                             if _post_decl.get(k) != v]
+                if _decl_bad:
+                    raise ValueError(
+                        f"migration provenance supplement metadata "
+                        f"for {rec.attempt_id!r} contradicts record "
+                        f"declarations {sorted(_decl_bad)} "
+                        "(provenance supplement tamper, relational)")
             # Evidence fingerprint recomputation: genuine migration
             # pre-image carries its era policy; legacy backfill
             # pre-image is the post record itself.
@@ -5660,17 +5939,110 @@ class ExperimentLedger:
             raise ValueError(
                 "migration provenance for missing/non-historical "
                 f"records {sorted(prov_rows)} (relational)")
-        for aid, attribution, want_attribution in _pending_attribution:
+        for aid, attribution, want_attribution, _rec, \
+                _credited_ctx, _seen_ctx, _pre_rec in \
+                _pending_attribution:
             if attribution == want_attribution:
                 continue
+            # Upgrade is bound, never a laundering step: a stored
+            # attribution may be rewritten only when it is absent
+            # (schema backfill) or legacy-equivalent -- identical
+            # to the recomputed attribution apart from the
+            # learning-policy version fields it predates (or the
+            # prior policy version it was written under). A
+            # tampered attribution in a migrating DB raises.
+            _legacy_equivalent = False
+            if isinstance(attribution, str):
+                try:
+                    _stored = json.loads(
+                        attribution,
+                        object_pairs_hook=_reject_duplicate_keys)
+                    _want = json.loads(want_attribution)
+                    if isinstance(_stored, dict):
+                        _stored_version = _stored.get(
+                            "learning_policy_version")
+                        if _stored_version is not None and \
+                                _stored_version != _want.get(
+                                    "learning_policy_version"):
+                            # Written natively under another policy:
+                            # equivalent only if it recomputes
+                            # exactly as a native attribution
+                            # under that policy. Tampering with
+                            # gain/attempts/credit fails here.
+                            # The stored attribution names the
+                            # outcome as written; migration may
+                            # have re-derived that outcome, so
+                            # equivalence is checked against both
+                            # the migrated record and its
+                            # pre-migration form.
+                            for _cand in (_rec, _pre_rec):
+                                if _cand is None:
+                                    continue
+                                _native, _ce, _ne = \
+                                    _learning_attribution(
+                                        _cand, _credited_ctx,
+                                        _seen_ctx,
+                                        _force_policy=
+                                        _policy_for_version(
+                                            _stored_version),
+                                        _force_historical=False,
+                                        _force_evidence_policy=
+                                        _policy_for_version(
+                                            _cand.policy_version))
+                                _native["evidence_fingerprint"] = \
+                                    _stored.get(
+                                        "evidence_fingerprint")
+                                if _stored == _native:
+                                    _legacy_equivalent = True
+                                    break
+                        else:
+                            # Pre-versioning attribution: identical
+                            # apart from version fields, or exactly
+                            # the native attribution under the
+                            # historical policy it predates.
+                            _s2, _w2 = dict(_stored), dict(_want)
+                            for _k in ("learning_policy_version",
+                                       "learning_policy_fingerprint",
+                                       "historical_policy_version"):
+                                _s2.pop(_k, None)
+                                _w2.pop(_k, None)
+                            _legacy_equivalent = (_s2 == _w2)
+                            if not _legacy_equivalent and \
+                                    _rec.historical_policy_version:
+                                for _cand in (_rec, _pre_rec):
+                                    if _cand is None:
+                                        continue
+                                    _native, _ce, _ne = \
+                                        _learning_attribution(
+                                            _cand, _credited_ctx,
+                                            _seen_ctx,
+                                            _force_policy=
+                                            _policy_for_version(
+                                                _rec.
+                                                historical_policy_version),
+                                            _force_historical=False,
+                                            _force_evidence_policy=
+                                            _policy_for_version(
+                                                _cand.policy_version))
+                                    _native["evidence_fingerprint"] = \
+                                        _s2.get(
+                                            "evidence_fingerprint")
+                                    for _k in (
+                                            "learning_policy_version",
+                                            "learning_policy_fingerprint",
+                                            "historical_policy_version"):
+                                        _native.pop(_k, None)
+                                    if _s2 == _native:
+                                        _legacy_equivalent = True
+                                        break
+                except Exception:
+                    _legacy_equivalent = False
             if (attribution is None and (
                     getattr(self, "_schema_migrating", False)
                     or "attribution_json" in self._added_columns)) or \
-                    aid in migrated_ids or getattr(
-                        self, "_schema_migrating", False):
-                # Record migrated in this load (or schema migration
-                # backfill): attribution is re-derived and rewritten
-                # in the same transaction.
+                    (_legacy_equivalent and (
+                        aid in migrated_ids or getattr(
+                            self, "_schema_migrating", False))):
                 con.execute(
                     "UPDATE learning_events SET attribution_json=? "
                     "WHERE attempt_id=?", (want_attribution, aid))
@@ -5744,17 +6116,23 @@ class ExperimentLedger:
                     reserved = self._expected_reservations(existing_recs)
                     _bindings = _correctness_measurement_bindings(
                         committed)
+                    _prompts = _measurement_prompt_bindings(committed)
                     for mid, mfp in _measurement_fingerprints(
                             committed.bench_rows).items():
                         if mid in reserved and (
                                 reserved[mid][0] != mfp
                                 or reserved[mid][3]
-                                != _bindings.get(mid)):
+                                != _bindings.get(mid)
+                                or _prompt_bindings_conflict(
+                                    reserved[mid][4],
+                                    _prompts.get(mid))):
                             raise ValueError(
                                 f"measurement_id {mid!r} already used for "
-                                "a different measurement record or "
-                                "conflicting correctness artifact "
-                                "(global reuse)")
+                                "a different measurement record, "
+                                "conflicting correctness artifact, or "
+                                "a different prompt identity "
+                                "(global reuse; prompt reassignment "
+                                "is not baseline reuse)")
                 # store raw artifacts (or require them already stored)
                 if committed.reference_logits_raw is not None:
                     for raw in (committed.reference_logits_raw,
@@ -5825,17 +6203,23 @@ class ExperimentLedger:
                 if _reserves_measurements(committed):
                     _bindings = _correctness_measurement_bindings(
                         committed)
+                    _prompts = _measurement_prompt_bindings(committed)
                     for mid, mfp in _measurement_fingerprints(
                             committed.bench_rows).items():
                         con.execute(
-                            "INSERT OR IGNORE INTO measurement_ids "
+                            "INSERT INTO measurement_ids "
                             "(measurement_id, evidence_fingerprint, attempt_id,"
                             " measurement_fingerprint,"
-                            " correctness_fingerprint)"
-                            " VALUES (?,?,?,?,?)",
+                            " correctness_fingerprint, prompt_fingerprint)"
+                            " VALUES (?,?,?,?,?,?)"
+                            " ON CONFLICT(measurement_id) DO UPDATE SET"
+                            " prompt_fingerprint="
+                            "excluded.prompt_fingerprint"
+                            " WHERE measurement_ids.prompt_fingerprint"
+                            " IS NULL",
                             (mid, committed.evidence_fingerprint,
                              committed.attempt_id, mfp,
-                             _bindings.get(mid)))
+                             _bindings.get(mid), _prompts.get(mid)))
                 con.commit()
             except BaseException:
                 con.rollback(); raise

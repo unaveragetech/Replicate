@@ -132,7 +132,7 @@ def test_candidate_cannot_loosen_policy(kw):
 
 def test_policy_in_fingerprint_and_record():
     v = verify_experiment(draft(C, gain=0.2))
-    assert v.policy_version == "gas-giant-verification/13"
+    assert v.policy_version == "gas-giant-verification/14"
     assert v.policy_fingerprint == verification_policy_fingerprint()
     d = v.to_dict(include_raw=True)
     d["policy_fingerprint"] = "0" * 64
