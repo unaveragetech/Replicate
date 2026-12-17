@@ -101,9 +101,12 @@ def test_plan_all_treatment_values_enforced():
     # carried identically by nested treatment + bench backend: keeps
     samples = SAMPLES
     rows = bench_rows(W, samples)
-    for arm, backend in (("baseline", "CPU"), ("candidate", "Metal")):
+    for arm, backend, flags in (("baseline", "CPU", ["-O2"]),
+                                ("candidate", "Metal", ["-O3"])):
         rows[arm]["records"][0]["backend"] = backend
+        rows[arm]["records"][0]["flags"] = flags
         rows[arm]["treatment"]["backend"] = backend
+        rows[arm]["treatment"]["flags"] = flags
         from replicate.gasgiant import treatment_fingerprint
         rows[arm]["treatment_fingerprint"] = treatment_fingerprint(
             rows[arm]["treatment"])
@@ -151,7 +154,8 @@ def test_rejected_experiment_does_not_reserve_measurements(tmp_path):
     assert rejected.decision == "revert"
     kept = submit(brain, C, gain=0.2, attempt_id="ok")
     assert kept.decision == "keep"
-    assert brain.area_attempts[KEY] == 2
+    # round 8: malformed rejected record is audit-only, no attempt
+    assert brain.area_attempts[KEY] == 1
 
 def test_baseline_reuse_and_normalized_measurement_identity(tmp_path):
     brain = GasGiantBrain(tmp_path / "b.db")
@@ -292,7 +296,7 @@ def test_policy_migration_old_db_replay(tmp_path, version):
     replayed = GasGiantBrain(db)  # must not brick
     assert replayed.area_attempts[KEY] == 1
     rec = ExperimentLedger(db).get("old1")
-    assert rec.policy_version == "gas-giant-verification/7"
+    assert rec.policy_version == "gas-giant-verification/8"
     assert rec.decision == "keep" and rec.measured_gain == pytest.approx(0.2)
     # migrated DB keeps working for new experiments
     assert submit(replayed, C, gain=0.3, attempt_id="new1").decision == "keep"

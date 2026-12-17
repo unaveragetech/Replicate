@@ -41,7 +41,7 @@ DECISIONS = ("keep", "revert")
 # Immutable (MappingProxyType): mutating the policy in-process to
 # loosen tolerances is impossible; assignment raises TypeError.
 VERIFICATION_POLICY = MappingProxyType({
-    "version": "gas-giant-verification/7",
+    "version": "gas-giant-verification/8",
     "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
     "min_gain": 0.01, "noise_margin": 0.0,
     "min_samples_per_arm": 3,
@@ -52,12 +52,30 @@ VERIFICATION_POLICY = MappingProxyType({
     "strict_all_original_records": True,
     "per_execution_measurement_identity": True,
     "plan_treatment_values_enforced": True,
-    "rejected_experiments_reserve_measurements": False,
+    "learning_keyed_measurement_set": True,
+    "valid_losses_reserve_measurements": True,
+    "malformed_audit_no_ranking_penalty": True,
+    "plan_flags_execution_evidence": True,
+    "controlled_workload_fields_required": True,
 })
 # Prior fixed policies, retained ONLY so an old ledger can be validated
 # under the rules it was written with and then migrated (re-derived
 # under the current policy) on replay. New drafts always use current.
 _PRIOR_POLICIES = {
+    "gas-giant-verification/7": MappingProxyType({
+        "version": "gas-giant-verification/7",
+        "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
+        "min_gain": 0.01, "noise_margin": 0.0,
+        "min_samples_per_arm": 3,
+        "require_bench_rows": True, "require_model_sha256": True,
+        "require_measurement_ids": True,
+        "require_treatment_build_identity": True,
+        "require_original_bench_artifacts": True,
+        "strict_all_original_records": True,
+        "per_execution_measurement_identity": True,
+        "plan_treatment_values_enforced": True,
+        "rejected_experiments_reserve_measurements": False,
+    }),
     "gas-giant-verification/5": MappingProxyType({
         "version": "gas-giant-verification/5",
         "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
@@ -381,6 +399,7 @@ class GasGiantBrain:
         self.area_attempts = {}
         self._attempts = {}  # attempt_id -> identity_json (ts/state-free)
         self._evidence_seen = set()       # evidence fingerprints learned
+        self._measurement_sets_seen = set()  # candidate measurement sets learned
         self._measurement_seen = {}       # measurement_id -> measurement fp
         self._replay()
 
@@ -420,7 +439,19 @@ class GasGiantBrain:
         if rec.evidence_fingerprint in self._evidence_seen:
             self._attempts[rec.attempt_id] = identity
             return False
-        if rec.decision == "keep":
+        # Learning is keyed by the candidate measurement set: the
+        # same candidate executions reused under a changed plan,
+        # note or declaration earn no repeated reward or penalty.
+        mset = _measurement_set_key(rec.bench_rows)
+        if mset is not None and mset in self._measurement_sets_seen:
+            self._attempts[rec.attempt_id] = identity
+            self._evidence_seen.add(rec.evidence_fingerprint)
+            return False
+        # Valid outcomes (keeps and valid losses) durably reserve
+        # measurement identity; malformed audit records reserve
+        # nothing and are not blocked by reservations.
+        reserves = _reserves_measurements(rec)
+        if reserves:
             for m, mfp in measurements.items():
                 seen_fp = self._measurement_seen.get(m)
                 if seen_fp is not None and seen_fp != mfp:
@@ -438,9 +469,19 @@ class GasGiantBrain:
             and known.gain_kind == rec.gain_kind
             and (rec.effort is None
                  or float(rec.effort) == float(known.effort)))
-        if not ranking_eligible:
+        # Audit vs learning are separate: malformed/incomplete
+        # evidence for a known candidate is recorded for audit but
+        # carries NO ranking penalty (no attempt, no failure, no
+        # gain) -- a broken submission is not a lost experiment.
+        audit_only = not _evidence_complete(rec)
+        if not ranking_eligible or audit_only:
             self._attempts[rec.attempt_id] = identity
             self._evidence_seen.add(rec.evidence_fingerprint)
+            if mset is not None and not audit_only:
+                self._measurement_sets_seen.add(mset)
+            if reserves:
+                for m, mfp in measurements.items():
+                    self._measurement_seen[m] = mfp
             return True
         key = (rec.area, rec.gain_kind)
         # compute before mutating, so a bad record changes nothing
@@ -453,7 +494,9 @@ class GasGiantBrain:
             gain_entry = [total, n + 1]
         self._attempts[rec.attempt_id] = identity
         self._evidence_seen.add(rec.evidence_fingerprint)
-        if rec.decision == "keep":
+        if mset is not None:
+            self._measurement_sets_seen.add(mset)
+        if reserves:
             for m, mfp in measurements.items():
                 self._measurement_seen[m] = mfp
         self.area_attempts[key] = self.area_attempts.get(key, 0) + 1
@@ -719,7 +762,7 @@ _BENCH_BOOL_FIELDS = ("use_mmap", "mmap", "use_mlock", "cpu_strict",
                       "no_op_offload", "no_host", "repack")
 _BENCH_TREATMENT_INT = ("build_number",)
 _BENCH_TREATMENT_STR = ("build_commit", "build_type", "backend",
-                        "cpu_info", "gpu_info", "executable_sha256")
+                        "cpu_info", "gpu_info", "executable_sha256", "kernel")
 # alias -> canonical; contradictory aliases poison the row
 _BENCH_ALIASES = {"tok_s": "avg_ts", "samples": "samples_ts",
                   "threads": "n_threads", "model": "model_filename",
@@ -983,6 +1026,16 @@ def parse_llama_bench(text, *, strict=False) -> list[dict]:
                     valid = False; break
                 treatment[f] = v.lower() if f == "executable_sha256" else v
         if not valid: continue
+        if r.get("flags") is not None:
+            v = r["flags"]
+            if isinstance(v, str):
+                if not v: continue
+                treatment["flags"] = v
+            elif (isinstance(v, list) and v
+                    and all(isinstance(x, str) and x for x in v)):
+                treatment["flags"] = list(v)
+            else:
+                continue
         if r.get("backends") is not None:
             v = r["backends"]
             if (not isinstance(v, list) or not v
@@ -1438,8 +1491,9 @@ TREATMENT_FIELDS = frozenset({
     "baseline_executable_sha256", "candidate_executable_sha256"})
 DEFAULT_PERMITTED_TREATMENT_FIELDS = tuple(sorted(TREATMENT_FIELDS))
 
-_LOGITS_COVERAGE_KEYS = ("logits_coverage_rows", "expected_logits_rows",
-                         "coverage_rows", "logits_rows")
+_LOGITS_COVERAGE_KEYS = ("logits_coverage_rows", "n_logits_rows",
+                         "expected_logits_rows", "coverage_rows",
+                         "logits_rows")
 
 def _logits_coverage_required(workload):
     vals = [workload[k] for k in _LOGITS_COVERAGE_KEYS if k in workload]
@@ -1646,6 +1700,46 @@ def _measurement_fingerprints(bench_rows):
                 out.setdefault(nid, hashlib.sha256(canon.encode()).hexdigest())
     return out
 
+def _arm_measurement_fingerprints(bench_rows, arm):
+    """measurement_id -> fingerprint for one arm only."""
+    if not isinstance(bench_rows, (dict, MappingProxyType)):
+        return {}
+    return _measurement_fingerprints({arm: bench_rows.get(arm)})
+
+def _measurement_set_key(bench_rows):
+    """Learning identity: the candidate-arm measurement set itself.
+    Reusing the same candidate executions -- even under a changed
+    plan, note or treatment declaration -- is the same evidence and
+    must not earn repeated reward/penalty. Baseline reuse across
+    different candidate executions remains legitimate. Returns None
+    when there is no candidate measurement identity to key on."""
+    cand = _arm_measurement_fingerprints(bench_rows, "candidate")
+    if not cand:
+        return None
+    return tuple(sorted(cand.items()))
+
+CONTROLLED_WORKLOAD_FIELDS = ("n_depth", "use_mmap", "flash_attn")
+
+def _controlled_workload_problems(w, where="workload"):
+    """Controlled fields change what tok/s means; they must be
+    declared, correctly typed, on workload and bench evidence --
+    never silently defaulted."""
+    problems = []
+    if not isinstance(w, (dict, MappingProxyType)):
+        return [f"{where} controlled fields missing {CONTROLLED_WORKLOAD_FIELDS}"]
+    w = _thaw(w)
+    if type(w.get("n_depth")) is not int or w.get("n_depth", -1) < 0:
+        problems.append(f"{where} n_depth required (non-negative int)")
+    # mmap alias must agree, canonical name required
+    if type(w.get("use_mmap")) is not bool:
+        problems.append(f"{where} use_mmap required (genuine bool)")
+    elif "mmap" in w and w["mmap"] is not w["use_mmap"]:
+        problems.append(f"{where} use_mmap/mmap aliases contradict")
+    fa = w.get("flash_attn")
+    if not (type(fa) is bool or (type(fa) is int and 0 <= fa <= 2)):
+        problems.append(f"{where} flash_attn required (bool or int 0..2)")
+    return problems
+
 def _bench_artifact_hashes(bench_rows):
     """Content addresses of original bench records, per arm."""
     out = {}
@@ -1696,6 +1790,16 @@ def _bench_row_problems(row, arm, workload, samples, treatment=None, plan=None, 
                workload.get("model_sha256")) if x is not None}
     if len(hashes) != 1:
         problems.append(f"{arm} model hash disagreement {sorted(hashes)}")
+    if strict:
+        problems += _controlled_workload_problems(
+            rw, f"{arm} bench row workload")
+        for f in CONTROLLED_WORKLOAD_FIELDS:
+            if f in workload and rw.get(f) != workload.get(f) or \
+                    (f in workload and type(rw.get(f)) is not type(workload.get(f))):
+                problems.append(f"{arm} bench row {f}={rw.get(f)!r} != "
+                                f"workload {workload.get(f)!r}")
+            if f in row and row[f] is not None and row[f] != rw.get(f):
+                problems.append(f"{arm} bench row {f} contradicts row workload")
     for f in ("n_prompt", "n_gen", "n_threads", "seed", "n_batch",
               "n_ubatch", "n_ctx", "type_k", "type_v", "cpu_mask",
               "cpu_strict", "poll", "n_parallel"):
@@ -1939,10 +2043,16 @@ def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
                         sources.append(("treatment", t[flat]))
                     if f in bench_t:
                         sources.append(("bench originals", bench_t[f]))
-                    if not sources:
+                    if f not in bench_t:
+                        # A declaration is not execution evidence:
+                        # planned flags/backend/kernel/build values
+                        # must appear in the bench originals that
+                        # actually ran, not merely be restated in
+                        # the experiment treatment.
                         problems.append(
                             f"plan {arm} treatment {f}={declared[f]!r} "
-                            "not carried by treatment or bench evidence")
+                            "not carried by bench execution evidence "
+                            "(declaration alone is not evidence)")
                     for where, v in sources:
                         same = (str(v).lower() == str(declared[f]).lower()
                                 if f == "executable_sha256"
@@ -1978,6 +2088,8 @@ def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
                     f"logits coverage {rows_covered} rows < declared "
                     f"{required_rows} rows")
     # workload completeness
+    if strict:
+        problems += _controlled_workload_problems(w)
     sha = w.get("model_sha256")
     if not isinstance(sha, str) or len(sha) != 64 or any(
             c not in "0123456789abcdefABCDEF" for c in sha):
@@ -2080,6 +2192,30 @@ def _derive_outcome(*, candidate, area, gain_kind, effort, workload,
     return {**gate, "diagnostic_gain": None,
             "correctness_ok": True, **stats}
 
+def _evidence_complete(rec) -> bool:
+    """Complete, well-formed evidence (whatever the outcome).
+    A valid loss -- complete evidence that lost on gain/noise or
+    correctness -- is a real measurement: it reserves its
+    measurement identity and teaches. Malformed/incomplete evidence
+    is audit-only: it reserves nothing and carries no ranking
+    penalty. Prior-policy records are judged under current rules
+    after migration, so this always uses the current policy."""
+    try:
+        meta = _validate_logits_metadata(rec.logits, require_evidence=True)
+        problems = _evidence_problems(
+            candidate=rec.candidate, area=rec.area,
+            gain_kind=rec.gain_kind, effort=rec.effort,
+            workload=rec.workload, treatment=rec.treatment,
+            timing_samples=rec.timing_samples, bench_rows=rec.bench_rows,
+            plan=rec.plan, policy=VERIFICATION_POLICY,
+            logits_shape=meta["shape"])
+    except Exception:
+        return False
+    return not problems
+
+def _reserves_measurements(rec) -> bool:
+    return rec.decision == "keep" or _evidence_complete(rec)
+
 def _evidence_fingerprint(workload_fp, treatment_fp, logits, samples,
                           bench_rows, plan=None, policy=None):
     payload = {"workload_fingerprint": workload_fp,
@@ -2089,6 +2225,14 @@ def _evidence_fingerprint(workload_fp, treatment_fp, logits, samples,
                "bench_rows": _thaw(bench_rows) if bench_rows else None,
                "bench_artifact_hashes": _bench_artifact_hashes(bench_rows),
                "plan": plan.to_dict() if plan is not None else None}
+    if policy is not None and policy["version"] == "gas-giant-verification/5":
+        # Round-5 payload predates plan/artifact-hash keys; a real
+        # round-5 database fingerprints this way and must migrate,
+        # not brick on a formula it never used.
+        payload = {k: payload[k] for k in
+                   ("workload_fingerprint", "treatment_fingerprint",
+                    "policy_fingerprint", "logits", "timing_samples",
+                    "bench_rows")}
     canon = json.dumps(_canonical(payload), sort_keys=True,
                        separators=(",", ":"))
     return hashlib.sha256(canon.encode()).hexdigest()
@@ -2423,6 +2567,7 @@ class VerifiedExperiment:
         """Attempt identity: everything except ts/state, so a retry
         with a new timestamp is the same attempt."""
         d = self.to_dict(); d.pop("ts"); d.pop("state")
+        d.pop("note", None)  # audit note: never identity, never dedup
         return json.dumps(d, sort_keys=True, separators=(",", ":"),
                           allow_nan=False)
 
@@ -2579,6 +2724,7 @@ class ExperimentLedger:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._schema_migrated = False
+        self._added_columns = set()
         with self._connect() as con:
             tables = {r[0] for r in con.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -2604,6 +2750,7 @@ class ExperimentLedger:
                     con.execute(f"ALTER TABLE experiment_records "
                                 f"ADD COLUMN {col} {decl}")
                     self._schema_migrated = True
+                    self._added_columns.add(col)
             for table, ddl in (
                 ("logits_artifacts", """CREATE TABLE IF NOT EXISTS
                     logits_artifacts (sha256 TEXT PRIMARY KEY,
@@ -2629,6 +2776,7 @@ class ExperimentLedger:
                 con.execute("ALTER TABLE measurement_ids ADD COLUMN "
                             "measurement_fingerprint TEXT")
                 self._schema_migrated = True
+                self._added_columns.add("measurement_fingerprint")
             con.commit()
 
     def _connect(self):
@@ -2642,7 +2790,7 @@ class ExperimentLedger:
         """Evidence identity excluding attempt/ts/state: what a
         deduped attempt ID is reserved for."""
         d = rec.to_dict()
-        for k in ("ts", "state", "attempt_id"):
+        for k in ("ts", "state", "attempt_id", "note"):
             d.pop(k, None)
         return json.dumps(d, sort_keys=True, separators=(",", ":"),
                           allow_nan=False)
@@ -2674,6 +2822,8 @@ class ExperimentLedger:
         for arm, hashes in _bench_artifact_hashes(rec.bench_rows).items():
             row = _thaw(rec.bench_rows).get(arm) if isinstance(
                 rec.bench_rows, (dict, MappingProxyType)) else {}
+            if not isinstance(row, dict):
+                row = {}
             for sha, record in zip(hashes, row.get("records") or []):
                 stored = con.execute(
                     "SELECT canonical_json FROM bench_artifacts "
@@ -2730,11 +2880,12 @@ class ExperimentLedger:
 
     def _expected_reservations(self, recs):
         """measurement_id -> (measurement_fp, evidence_fp, attempt_id)
-        from KEPT experiments only, first reserver wins. Rejected
-        experiments reserve nothing."""
+        from valid outcomes only (keeps AND valid losses), first
+        reserver wins in insertion order. Malformed audit records
+        reserve nothing."""
         expected = {}
         for rec in recs:
-            if rec.decision != "keep":
+            if not _reserves_measurements(rec):
                 continue
             for mid, mfp in _measurement_fingerprints(rec.bench_rows).items():
                 if mid in expected and expected[mid][0] != mfp:
@@ -2753,7 +2904,7 @@ class ExperimentLedger:
             "SELECT attempt_id, canonical_json, workload_fingerprint,"
             " treatment_fingerprint, decision, area, gain_kind,"
             " measured_gain, ts, state, evidence_fingerprint"
-            " FROM experiment_records ORDER BY ts, attempt_id").fetchall()
+            " FROM experiment_records ORDER BY rowid").fetchall()  # insertion order: ts may be out of order, reservations are first-come
         recs, seen_evidence, migrated_any = [], {}, False
         for row in rows:
             (pk, canon, wfp, tfp, decision, area, gain_kind,
@@ -2785,22 +2936,35 @@ class ExperimentLedger:
                 "ts": (ts, float(rec.ts)),
                 "evidence_fingerprint": (efp_col, rec.evidence_fingerprint),
             }
+            prior_policy = not _policy_is_current(
+                _policy_for_version(rec.policy_version))
             for col, (got, want) in col_expect.items():
                 if got is None and col in ("workload_fingerprint",
                                            "treatment_fingerprint",
                                            "evidence_fingerprint"):
-                    continue  # pre-column schema; filled below
+                    if col in self._added_columns or prior_policy:
+                        continue  # genuine pre-column schema / migration
+                    raise ValueError(
+                        f"SQLite column {col} is NULL (relational "
+                        "consistency); fingerprints are never silently "
+                        "repaired")
                 if got != want or (col in ("measured_gain", "ts")
                                    and got is not None
                                    and type(got) not in (int, float)):
                     raise ValueError(
                         f"SQLite column {col}={got!r} contradicts embedded "
                         f"record {want!r} (relational consistency)")
+            if state_col is None and "state" not in self._added_columns \
+                    and not prior_policy:
+                raise ValueError("SQLite state column is NULL "
+                                 "(relational consistency)")
             if state_col is not None and state_col != d["state"] and not (
                     state_col == "committed" and d["state"] == "verified"):
                 raise ValueError("SQLite state column contradicts embedded "
                                  "record (relational consistency)")
-            if canon != rec.canonical_json():
+            if canon != rec.canonical_json() and not prior_policy:
+                # Prior-policy records (round 5) predate plan/artifact
+                # keys in canonical form; they are rewritten below.
                 raise ValueError("canonical_json is not the canonical form "
                                  "of the embedded record (relational)")
             if rec.evidence_fingerprint in seen_evidence:
@@ -2809,7 +2973,7 @@ class ExperimentLedger:
                     "records (dedup must alias, not duplicate)")
             seen_evidence[rec.evidence_fingerprint] = rec.attempt_id
             full = self._recompute(con, rec)
-            if not _policy_is_current(_policy_for_version(rec.policy_version)):
+            if prior_policy:
                 full = self._migrate_record(full)
                 migrated_any = True
                 con.execute(
@@ -2823,8 +2987,9 @@ class ExperimentLedger:
                      "committed", full.evidence_fingerprint,
                      full.workload_fingerprint, full.treatment_fingerprint,
                      full.attempt_id))
-            elif wfp is None or tfp is None or efp_col is None \
-                    or state_col is None:
+            elif self._added_columns and (wfp is None or tfp is None
+                                          or efp_col is None
+                                          or state_col is None):
                 con.execute(
                     "UPDATE experiment_records SET workload_fingerprint=?,"
                     " treatment_fingerprint=?, evidence_fingerprint=?,"
@@ -2882,8 +3047,7 @@ class ExperimentLedger:
         actual = {mid: (mfp, efp, aid) for mid, efp, aid, mfp in con.execute(
             "SELECT measurement_id, evidence_fingerprint, attempt_id,"
             " measurement_fingerprint FROM measurement_ids")}
-        if migrated_any or self._schema_migrated or \
-                any(v[0] is None for v in actual.values()):
+        if migrated_any or self._schema_migrated:
             con.execute("DELETE FROM measurement_ids")
             for mid, (mfp, efp, aid) in expected.items():
                 con.execute(
@@ -2948,7 +3112,7 @@ class ExperimentLedger:
                 # reuse) is legitimate, same ID naming a different
                 # record is corrupt. Rejected experiments neither
                 # reserve nor are blocked by reservations.
-                if committed.decision == "keep":
+                if _reserves_measurements(committed):
                     reserved = self._expected_reservations(existing_recs)
                     for mid, mfp in _measurement_fingerprints(
                             committed.bench_rows).items():
@@ -2968,6 +3132,8 @@ class ExperimentLedger:
                 for arm, hashes in _bench_artifact_hashes(
                         committed.bench_rows).items():
                     brow = _thaw(committed.bench_rows).get(arm) or {}
+                    if not isinstance(brow, dict):
+                        brow = {}
                     for sha, record in zip(hashes, brow.get("records") or []):
                         con.execute(
                             "INSERT OR IGNORE INTO bench_artifacts "
@@ -2991,7 +3157,7 @@ class ExperimentLedger:
                      if committed.measured_gain is not None else None,
                      float(committed.ts), committed.state.value,
                      committed.evidence_fingerprint))
-                if committed.decision == "keep":
+                if _reserves_measurements(committed):
                     for mid, mfp in _measurement_fingerprints(
                             committed.bench_rows).items():
                         con.execute(

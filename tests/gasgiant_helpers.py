@@ -4,14 +4,16 @@ from replicate.gasgiant import (ExperimentDraft, ExperimentPlan,
     treatment_fingerprint, workload_fingerprint)
 
 W = {"model": "tiny.gguf", "model_sha256": "a" * 64, "seed": 42,
-     "n_prompt": 128, "n_gen": 64, "n_threads": 4, "n_vocab": 2}
+     "n_prompt": 128, "n_gen": 64, "n_threads": 4, "n_vocab": 2,
+     "n_depth": 0, "use_mmap": True, "flash_attn": False}
 REF = struct.pack("<2f", 0.0, 1.0)
 FLIPPED = struct.pack("<2f", 1.0, 0.0)
 BASE_COMMIT, CAND_COMMIT = "base0001", "cand0002"
 
 def bench_row(workload, samples, measurement_id=None, build_commit=BASE_COMMIT, executable_sha256="c"*64):
     rw = {k: workload[k] for k in
-          ("model_sha256", "seed", "n_prompt", "n_gen", "n_threads")
+          ("model_sha256", "seed", "n_prompt", "n_gen", "n_threads",
+           "n_depth", "use_mmap", "flash_attn")
           if k in workload}
     rw["model_filename"] = workload.get("model", "tiny.gguf")
     mean = sum(samples) / len(samples)

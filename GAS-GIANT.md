@@ -60,6 +60,53 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 8 — expert round-7 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 7: 419/419 bundled, prior adversarial 175/236, new
+adversarial 7/21, round-6 harness 21/27. Verification policy bumped
+to `gas-giant-verification/8` (v5/v6/v7 retained for migration).
+
+- Learning is keyed by the candidate measurement set: reusing the
+  same candidate executions — including under a plan-only change,
+  new note or restated declaration — earns no repeated reward or
+  penalty. Baseline reuse across genuinely new candidate
+  executions still learns.
+- Valid losses durably reserve measurement identity (SQLite
+  `measurement_ids`, brain, replay): complete evidence that lost
+  on gain/noise/correctness is a real measurement; the same ID
+  naming a different record later rejects. Malformed records
+  reserve nothing.
+- Audit vs learning are separate: malformed/incomplete evidence
+  for a known candidate is ledgered for audit with NO ranking
+  penalty (no attempt/failure/gain); correctness losses with
+  complete evidence still penalize.
+- Planned flags (and every declared plan treatment value) require
+  execution evidence in the bench originals; restating them in the
+  experiment treatment is a declaration, not evidence. Parser now
+  carries `flags`/`kernel` as bench treatment identity.
+- Controlled workload fields `n_depth`, `use_mmap`, `flash_attn`
+  are required, correctly typed, and must match bench evidence on
+  both arms — never silently defaulted.
+- Logits coverage accepts the `n_logits_rows` naming (workload,
+  plan dict, plan field; aliases must agree).
+- Audit note is excluded from attempt/experiment identity: dedup
+  alias replay no longer bricks on a changed note, and a retry
+  differing only by note is idempotent.
+- Ledger replay is insertion-ordered, not timestamp-ordered:
+  out-of-order timestamps with baseline reuse keep first-come
+  reservations stable.
+- NULL fingerprint/state/measurement-fingerprint columns are
+  relational corruption and raise; they are never silently
+  repaired (genuine pre-column schema and prior-policy migration
+  excepted).
+- Round-5 databases migrate: the legacy v5 evidence-fingerprint
+  payload (predating plan/artifact-hash keys) and pre-plan
+  canonical form are recognized, re-derived under v8, rewritten.
+
+446 tests pass (419 prior, three prior tests updated for the new
+audit/policy semantics, + 27 new round-8 adversarial tests).
+
 ## Round 7 — expert round-6 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.
