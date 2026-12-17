@@ -296,7 +296,7 @@ def test_policy_migration_old_db_replay(tmp_path, version):
     replayed = GasGiantBrain(db)  # must not brick
     assert replayed.area_attempts[KEY] == 1
     rec = ExperimentLedger(db).get("old1")
-    assert rec.policy_version == "gas-giant-verification/8"
+    assert rec.policy_version == "gas-giant-verification/9"
     assert rec.decision == "keep" and rec.measured_gain == pytest.approx(0.2)
     # migrated DB keeps working for new experiments
     assert submit(replayed, C, gain=0.3, attempt_id="new1").decision == "keep"

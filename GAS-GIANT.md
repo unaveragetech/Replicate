@@ -60,6 +60,50 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 9 — expert round-8 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 8: 446/446 bundled, prior adversarial 192/257, new
+adversarial 5/19, round-7 harness 17/21. Verification policy bumped
+to `gas-giant-verification/9` (v5/v6/v7/v8 retained for migration).
+
+- Per-execution learning credit: candidate executions are credited
+  once, globally, by measurement identity. An overlapping
+  measurement set earns only the fraction of its candidate
+  executions that are new (attempts/gain/failures are fractional);
+  a fully reused set earns nothing. Audit-only and
+  ranking-ineligible submissions consume no credit, so correcting
+  them and resubmitting the same executions can still learn.
+- Live brain agrees with replay: a brain syncs records committed
+  externally (another brain/ledger, migration rewrite, tampered
+  row — content-hash signature) in insertion order before learning
+  or scoring.
+- Evidence identity includes the candidate declaration
+  (candidate/area/gain_kind/effort): correcting an invalid
+  effort/gain_kind is different evidence, never dedup-aliased to
+  the invalid record.
+- Malformed/missing/contradictory vocab is audit-only incomplete
+  evidence (ledgered, no ranking penalty, no crash); a well-formed
+  vocab disagreeing with the logits shape remains a correctness
+  veto with penalty.
+- Plan enforcement covers flat treatment (`candidate_flags`,
+  top-level `flags`, ...): plan-forbidden flat fields revert, and
+  unplanned treatment declarations contradicting bench execution
+  evidence revert whether nested, flat, or top-level.
+- A corrupted audit record (non-dict canonical JSON, missing/draft
+  state, bad JSON) is relational corruption and raises on replay
+  and live sync — never silently skipped.
+- Migration preserves history: a round-5 decision (keep or loss)
+  survives migration with its gain and learning; a round-6/7
+  audit-only revert keeps the attempt/failure penalty it carried
+  before the round-8 audit/learning split, without consuming
+  execution credit. Round-8 audit records gain no retroactive
+  penalty, and round-6/7/8 keeps failing current strict evidence
+  still downgrade.
+
+474 tests pass (446 prior + 26 new round-9 adversarial tests; the
+full suite count includes legacy tests).
+
 ## Round 8 — expert round-7 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.

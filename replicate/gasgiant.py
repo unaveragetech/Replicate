@@ -41,7 +41,7 @@ DECISIONS = ("keep", "revert")
 # Immutable (MappingProxyType): mutating the policy in-process to
 # loosen tolerances is impossible; assignment raises TypeError.
 VERIFICATION_POLICY = MappingProxyType({
-    "version": "gas-giant-verification/8",
+    "version": "gas-giant-verification/9",
     "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
     "min_gain": 0.01, "noise_margin": 0.0,
     "min_samples_per_arm": 3,
@@ -57,11 +57,36 @@ VERIFICATION_POLICY = MappingProxyType({
     "malformed_audit_no_ranking_penalty": True,
     "plan_flags_execution_evidence": True,
     "controlled_workload_fields_required": True,
+    "per_execution_learning_credit": True,
+    "evidence_identity_includes_candidate_fields": True,
+    "malformed_vocab_audit_only": True,
+    "plan_flat_treatment_enforced": True,
+    "unplanned_treatment_contradiction_enforced": True,
+    "corrupted_audit_record_raises": True,
+    "historical_migration_learning_preserved": True,
 })
 # Prior fixed policies, retained ONLY so an old ledger can be validated
 # under the rules it was written with and then migrated (re-derived
 # under the current policy) on replay. New drafts always use current.
 _PRIOR_POLICIES = {
+    "gas-giant-verification/8": MappingProxyType({
+        "version": "gas-giant-verification/8",
+        "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
+        "min_gain": 0.01, "noise_margin": 0.0,
+        "min_samples_per_arm": 3,
+        "require_bench_rows": True, "require_model_sha256": True,
+        "require_measurement_ids": True,
+        "require_treatment_build_identity": True,
+        "require_original_bench_artifacts": True,
+        "strict_all_original_records": True,
+        "per_execution_measurement_identity": True,
+        "plan_treatment_values_enforced": True,
+        "learning_keyed_measurement_set": True,
+        "valid_losses_reserve_measurements": True,
+        "malformed_audit_no_ranking_penalty": True,
+        "plan_flags_execution_evidence": True,
+        "controlled_workload_fields_required": True,
+    }),
     "gas-giant-verification/7": MappingProxyType({
         "version": "gas-giant-verification/7",
         "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
@@ -399,8 +424,12 @@ class GasGiantBrain:
         self.area_attempts = {}
         self._attempts = {}  # attempt_id -> identity_json (ts/state-free)
         self._evidence_seen = set()       # evidence fingerprints learned
-        self._measurement_sets_seen = set()  # candidate measurement sets learned
+        # Candidate executions already credited, by measurement
+        # fingerprint: overlapping sets earn credit only for the
+        # executions not seen before (per-execution credit).
+        self._candidate_executions_credited = set()
         self._measurement_seen = {}       # measurement_id -> measurement fp
+        self._ledger_signature = None
         self._replay()
 
     def _ledger(self):
@@ -409,9 +438,40 @@ class GasGiantBrain:
     # -- replay: only records read back from SQLite (raw logits
     # recomputed from the artifact store) teach
     def _replay(self):
-        if not self._sqlite_path.exists(): return
+        self._sync_from_ledger(force=True)
+
+    def _signature(self):
+        # Content hash, not mtime/counts: an external commit, a
+        # migration rewrite, or a tampered audit row must all be
+        # visible to a live brain exactly as to a fresh replay.
+        if not self._sqlite_path.exists():
+            return None
+        h = hashlib.sha256()
+        for suffix in ("", "-wal"):
+            path = Path(str(self._sqlite_path) + suffix)
+            if path.exists():
+                h.update(path.read_bytes())
+            h.update(b"\0")
+        return h.hexdigest()
+
+    def _sync_from_ledger(self, force=False):
+        """Live state must agree with replay: records committed by
+        another brain/ledger since this brain was created are learned
+        in insertion order before any new learning or scoring."""
+        if getattr(self, "_sqlite_path", None) is None or \
+                not self._sqlite_path.exists():
+            return
+        signature = self._signature()
+        if not force and signature == self._ledger_signature:
+            return
         for rec in self._ledger().records():
-            self._learn_committed(rec, replay=True)
+            if rec.attempt_id not in self._attempts:
+                self._learn_committed(rec, replay=True)
+            else:
+                # identity conflict / corrupted alias must surface,
+                # exactly as a fresh replay would surface it
+                self._learn_committed(rec, replay=True)
+        self._ledger_signature = self._signature()
 
     def _learn_committed(self, rec, replay=False):
         if not isinstance(rec, VerifiedExperiment):
@@ -439,14 +499,18 @@ class GasGiantBrain:
         if rec.evidence_fingerprint in self._evidence_seen:
             self._attempts[rec.attempt_id] = identity
             return False
-        # Learning is keyed by the candidate measurement set: the
-        # same candidate executions reused under a changed plan,
-        # note or declaration earn no repeated reward or penalty.
-        mset = _measurement_set_key(rec.bench_rows)
-        if mset is not None and mset in self._measurement_sets_seen:
-            self._attempts[rec.attempt_id] = identity
-            self._evidence_seen.add(rec.evidence_fingerprint)
-            return False
+        # Per-execution learning credit: candidate executions are
+        # credited once, globally. An overlapping measurement set
+        # earns only the fraction of its candidate executions that
+        # are new -- reusing half the executions cannot earn a
+        # second full reward or penalty.
+        candidate_executions = set(
+            _arm_measurement_fingerprints(rec.bench_rows,
+                                         "candidate").items())
+        new_executions = candidate_executions - \
+            self._candidate_executions_credited
+        credit = (len(new_executions) / len(candidate_executions)
+                  if candidate_executions else 1.0)
         # Valid outcomes (keeps and valid losses) durably reserve
         # measurement identity; malformed audit records reserve
         # nothing and are not blocked by reservations.
@@ -473,40 +537,60 @@ class GasGiantBrain:
         # evidence for a known candidate is recorded for audit but
         # carries NO ranking penalty (no attempt, no failure, no
         # gain) -- a broken submission is not a lost experiment.
-        audit_only = not _evidence_complete(rec)
+        audit_only = _audit_only(rec)
         if not ranking_eligible or audit_only:
+            # No ranking effect and -- crucially -- no execution
+            # credit consumed: correcting an invalid effort/gain_kind
+            # (or any malformed submission) and resubmitting the same
+            # executions must still be able to learn.
             self._attempts[rec.attempt_id] = identity
             self._evidence_seen.add(rec.evidence_fingerprint)
-            if mset is not None and not audit_only:
-                self._measurement_sets_seen.add(mset)
             if reserves:
                 for m, mfp in measurements.items():
                     self._measurement_seen[m] = mfp
             return True
+        if credit <= 0.0 and not _historical_learning(rec):
+            self._attempts[rec.attempt_id] = identity
+            self._evidence_seen.add(rec.evidence_fingerprint)
+            if reserves:
+                for m, mfp in measurements.items():
+                    self._measurement_seen[m] = mfp
+            return False
+        if _historical_learning(rec) and \
+                rec.historical_policy_version in (
+                    "gas-giant-verification/6",
+                    "gas-giant-verification/7"):
+            # Historical audit penalty is preserved in full, but it
+            # does not consume execution credit: a corrected valid
+            # resubmission of the same executions can still learn.
+            credit = 1.0
+            consume_credit = False
+        else:
+            consume_credit = True
         key = (rec.area, rec.gain_kind)
         # compute before mutating, so a bad record changes nothing
         gain_entry = None
         if rec.measured_gain is not None:
-            s_, n = self.area_gain.get(key, [0.0, 0])
-            total = s_ + float(rec.measured_gain)
+            s_, n = self.area_gain.get(key, [0.0, 0.0])
+            total = s_ + credit * float(rec.measured_gain)
             if not math.isfinite(total):
                 raise ValueError("derived gain sum is not finite")
-            gain_entry = [total, n + 1]
+            gain_entry = [total, n + credit]
         self._attempts[rec.attempt_id] = identity
         self._evidence_seen.add(rec.evidence_fingerprint)
-        if mset is not None:
-            self._measurement_sets_seen.add(mset)
+        if consume_credit:
+            self._candidate_executions_credited |= candidate_executions
         if reserves:
             for m, mfp in measurements.items():
                 self._measurement_seen[m] = mfp
-        self.area_attempts[key] = self.area_attempts.get(key, 0) + 1
+        self.area_attempts[key] = self.area_attempts.get(key, 0.0) + credit
         if gain_entry is not None:
             self.area_gain[key] = gain_entry
         if rec.decision == "revert":
-            self.area_fail[key] = self.area_fail.get(key, 0) + 1
+            self.area_fail[key] = self.area_fail.get(key, 0.0) + credit
         if not rec.correctness_ok:
             self.area_correctness_fail[key] = \
-                self.area_correctness_fail.get(key, 0) + 1
+                self.area_correctness_fail.get(key, 0.0) + credit
         return True
 
     def learn(self, attempt_id) -> bool:
@@ -519,11 +603,17 @@ class GasGiantBrain:
             raise ValueError("brain learns only by committed attempt ID "
                              "read back from the SQLite ledger; record "
                              "objects and serialized state are not accepted")
+        known_before = attempt_id in self._attempts
+        self._sync_from_ledger()
         rec = self._ledger().get(attempt_id)
         if rec is None:
             raise ValueError(f"attempt_id {attempt_id!r} is not committed "
                              "in the SQLite ledger")
-        return self._learn_committed(rec)
+        learned = self._learn_committed(rec)
+        # sync may have learned it just now (external commit): that
+        # is learning by this call, not a no-op retry
+        return learned or (not known_before
+                           and rec.attempt_id in self._attempts)
 
     def submit(self, draft) -> "VerifiedExperiment":
         """Draft -> verify -> commit to SQLite -> read back by attempt
@@ -532,12 +622,14 @@ class GasGiantBrain:
         if not isinstance(draft, ExperimentDraft):
             raise ValueError("submit requires an ExperimentDraft carrying "
                              "evidence; asserted decision/gain is not accepted")
+        self._sync_from_ledger()
         verified = ExperimentVerifier().verify(draft)
         committed = self._ledger().append(verified)
         read_back = self._ledger().get(committed.attempt_id)
         if read_back is None or read_back.identity_json() != committed.identity_json():
             raise ValueError("committed record failed read-back verification")
         self._learn_committed(read_back)
+        self._ledger_signature = self._signature()
         return read_back
 
     def record(self, item, **kw):
@@ -555,6 +647,7 @@ class GasGiantBrain:
             self.learn(item)
             return self._ledger().get(item)
         if isinstance(item, VerifiedExperiment):
+            self._sync_from_ledger()
             read_back = self._ledger().get(item.attempt_id)
             if read_back is None:
                 raise ValueError(f"attempt_id {item.attempt_id!r} is not "
@@ -577,14 +670,20 @@ class GasGiantBrain:
                    Path(str(self._sqlite_path) + "-shm"),
                    Path(str(self._sqlite_path) + "-journal")]
         _reject_overwrite(dest, sources, "export_jsonl")
+        self._sync_from_ledger()
         return self._ledger().export_jsonl(dest)
 
-    def fail_rate(self, area, gain_kind="end_to_end_tok_s") -> float:
+    def fail_rate(self, area, gain_kind="end_to_end_tok_s",
+                  _sync=True) -> float:
+        if _sync:
+            self._sync_from_ledger()
         key = (area, gain_kind)
         attempts = self.area_attempts.get(key, 0)
         if attempts <= 0: return 0.0
         return min(1.0, max(0.0, self.area_fail.get(key, 0) / attempts))
-    def score(self, c: Candidate) -> float:
+    def score(self, c: Candidate, _sync=True) -> float:
+        if _sync:
+            self._sync_from_ledger()
         validate_candidate_fields(expected_gain=c.expected_gain, risk=c.risk,
                                   effort=c.effort, gain_kind=c.gain_kind,
                                   status=c.status)
@@ -594,9 +693,12 @@ class GasGiantBrain:
             raise ValueError("derived posterior gain is not finite")
         denom = 0.2 + float(c.effort)
         return (posterior * (1 - float(c.risk)) / denom
-                - 0.05 * self.fail_rate(c.area, c.gain_kind) / denom)
+                - 0.05 * self.fail_rate(c.area, c.gain_kind,
+                                        _sync=False) / denom)
     def rank(self, candidates=CATALOGUE):
-        return sorted(((self.score(c), c) for c in candidates),
+        self._sync_from_ledger()
+        return sorted(((self.score(c, _sync=False), c)
+                       for c in candidates),
                       key=lambda t: t[0], reverse=True)
 
 # ---------------------------------------------------------------- gate
@@ -2002,6 +2104,16 @@ def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
     if TREATMENT_FIELDS & set(w):
         problems.append(f"treatment fields {sorted(TREATMENT_FIELDS & set(w))} "
                         "inside workload descriptor")
+    # Malformed/missing vocab is incomplete evidence (audit-only),
+    # never a correctness penalty and never a crash: a vocab that is
+    # a string/bool/contradictory alias cannot be compared to the
+    # logits shape, so the submission is malformed, not wrong.
+    try:
+        vocab = _workload_vocab(w)
+        if vocab is None:
+            problems.append("workload vocab missing (n_vocab required)")
+    except ValueError as e:
+        problems.append(f"workload vocab malformed: {e}")
     # treatment executable/build identity required per arm
     for arm in ("baseline", "candidate"):
         commit, exe = _arm_build_identity(t, arm)
@@ -2013,6 +2125,57 @@ def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
             problems.append(f"treatment {arm} executable_sha256 invalid")
         if commit is not None and (not isinstance(commit, str) or not commit):
             problems.append(f"treatment {arm} build_commit invalid")
+    if strict:
+        # Flat and unplanned treatment declarations are enforced too:
+        # candidate_flags/baseline_flags (or a top-level flags) that
+        # the plan forbids, or that contradict the bench execution
+        # evidence, cannot keep -- only checking nested/planned
+        # fields left a flat-treatment hole.
+        for arm in ("baseline", "candidate"):
+            nested = t.get(arm) if isinstance(t.get(arm), dict) else {}
+            bench_t = {}
+            if isinstance(bench_rows, (dict, MappingProxyType)) and \
+                    isinstance(bench_rows.get(arm), (dict, MappingProxyType)):
+                bench_t = _thaw(bench_rows[arm]).get("treatment") or {}
+            declared_sources = {}
+            for f in TREATMENT_FIELDS:
+                sources = []
+                if f in nested:
+                    sources.append((f"treatment {arm}", nested[f]))
+                flat = f"{arm}_{f}"
+                if flat in t:
+                    sources.append((f"treatment {flat}", t[flat]))
+                if arm == "candidate" and f in t:
+                    sources.append((f"treatment {f}", t[f]))
+                if sources:
+                    declared_sources[f] = sources
+            for f, sources in declared_sources.items():
+                if plan is not None and \
+                        f not in plan.permitted_treatment_fields:
+                    problems.append(
+                        f"treatment {arm} field {f!r} not permitted "
+                        "by plan (flat/unplanned treatment)")
+                for where, v in sources:
+                    try:
+                        _validate_treatment_value(f, v)
+                    except ValueError as e:
+                        problems.append(f"{where} invalid: {e}")
+                        continue
+                    if f in bench_t:
+                        same = (str(v).lower() ==
+                                str(bench_t[f]).lower()
+                                if f == "executable_sha256"
+                                else _thaw(v) == _thaw(bench_t[f]))
+                        if not same:
+                            problems.append(
+                                f"{where}={v!r} contradicts bench "
+                                f"execution evidence {bench_t[f]!r} "
+                                "(unplanned treatment)")
+                vals = [_thaw(v) for _where, v in sources]
+                if any(v != vals[0] for v in vals[1:]):
+                    problems.append(
+                        f"treatment {arm} field {f!r} declared "
+                        "contradictorily (nested vs flat)")
     if plan is not None:
         if workload_fingerprint(w) != workload_fingerprint(plan.workload):
             problems.append("workload does not match ExperimentPlan workload")
@@ -2148,11 +2311,20 @@ def _derive_outcome(*, candidate, area, gain_kind, effort, workload,
     policy = VERIFICATION_POLICY if policy is None else policy
     meta = _validate_logits_metadata(logits, require_evidence=True)
     samples = _validate_timing_samples(timing_samples, require_arms=True)
-    vocab = _workload_vocab(workload)
+    try:
+        vocab = _workload_vocab(workload)
+        vocab_malformed = vocab is None
+    except ValueError:
+        vocab = None
+        vocab_malformed = True
     vocab_ok = vocab is not None and vocab == meta["shape"][-1]
     argmax_ok = bool(meta["argmax_match"]) and all(
         a == b for a, b in meta["argmax_rows"])
-    correctness_ok = bool(meta["ok"]) and argmax_ok and vocab_ok
+    # Malformed/missing vocab: audit-only incomplete evidence below,
+    # not a correctness veto. A well-formed vocab that disagrees
+    # with the logits shape IS a correctness veto.
+    correctness_ok = bool(meta["ok"]) and argmax_ok and \
+        (vocab_ok or vocab_malformed)
     base, cand = samples["baseline"], samples["candidate"]
     stats = {"baseline_tok_s": _mean(base), "candidate_tok_s": _mean(cand),
              "baseline_stddev": _pstdev(base),
@@ -2160,7 +2332,7 @@ def _derive_outcome(*, candidate, area, gain_kind, effort, workload,
     gain = stats["candidate_tok_s"] / stats["baseline_tok_s"] - 1.0
     diagnostic = gain if _valid_gain(gain) else None
     if not correctness_ok:
-        if not vocab_ok:
+        if not vocab_ok and not vocab_malformed:
             why = (f"workload vocab {vocab!r} != logits shape[-1] "
                    f"{meta['shape'][-1]}")
         elif not argmax_ok:
@@ -2213,11 +2385,35 @@ def _evidence_complete(rec) -> bool:
         return False
     return not problems
 
+def _historical_learning(rec) -> bool:
+    """A migrated record whose historical outcome is preserved:
+    round-5 decisions survive migration, and round-6/7 audit-only
+    reverts keep the learning penalty they carried when written
+    (the audit/learning split arrived in round 8; migration must
+    not retroactively erase historical learning)."""
+    return bool(getattr(rec, "historical_outcome_preserved", False)
+                and getattr(rec, "historical_policy_version", None) in (
+                    "gas-giant-verification/5",
+                    "gas-giant-verification/6",
+                    "gas-giant-verification/7"))
+
+def _audit_only(rec) -> bool:
+    return not _evidence_complete(rec) and not _historical_learning(rec)
+
 def _reserves_measurements(rec) -> bool:
-    return rec.decision == "keep" or _evidence_complete(rec)
+    if rec.decision == "keep" or _evidence_complete(rec):
+        return True
+    # A preserved round-5 outcome was a valid measurement under the
+    # rules it was written with; it reserves its identity. Round-6/7
+    # audit reverts reserved nothing then and reserve nothing now.
+    return bool(_historical_learning(rec)
+                and rec.historical_policy_version ==
+                "gas-giant-verification/5")
 
 def _evidence_fingerprint(workload_fp, treatment_fp, logits, samples,
-                          bench_rows, plan=None, policy=None):
+                          bench_rows, plan=None, policy=None,
+                          candidate=None, area=None, gain_kind=None,
+                          effort=None):
     payload = {"workload_fingerprint": workload_fp,
                "treatment_fingerprint": treatment_fp,
                "policy_fingerprint": verification_policy_fingerprint(policy),
@@ -2225,6 +2421,18 @@ def _evidence_fingerprint(workload_fp, treatment_fp, logits, samples,
                "bench_rows": _thaw(bench_rows) if bench_rows else None,
                "bench_artifact_hashes": _bench_artifact_hashes(bench_rows),
                "plan": plan.to_dict() if plan is not None else None}
+    version = policy["version"] if policy is not None else \
+        VERIFICATION_POLICY["version"]
+    if version not in ("gas-giant-verification/5",
+                       "gas-giant-verification/6",
+                       "gas-giant-verification/7",
+                       "gas-giant-verification/8"):
+        # Evidence identity includes the candidate declaration:
+        # correcting an invalid effort/gain_kind/area/candidate is
+        # DIFFERENT evidence, never an alias of the invalid record.
+        payload["candidate_identity"] = {
+            "candidate": candidate, "area": area,
+            "gain_kind": gain_kind, "effort": effort}
     if policy is not None and policy["version"] == "gas-giant-verification/5":
         # Round-5 payload predates plan/artifact-hash keys; a real
         # round-5 database fingerprints this way and must migrate,
@@ -2297,7 +2505,8 @@ class ExperimentDraft:
                     workload_fingerprint(plan.workload):
                 raise ValueError("draft workload does not match "
                                  "ExperimentPlan workload")
-        _workload_vocab(self.workload)
+        # malformed vocab is audit-only evidence, judged by the
+        # verifier -- constructing the draft must not crash on it
         meta = _validate_logits_metadata(
             {"shape": list(self.logits_shape), "dtype": self.logits_dtype,
              "byte_order": self.byte_order})
@@ -2372,6 +2581,15 @@ class VerifiedExperiment:
     plan: object = None
     policy_version: str = VERIFICATION_POLICY["version"]
     policy_fingerprint: str = ""
+    # Historical outcome preserved across policy migration (round-5
+    # decision; round-6/7 audit learning). None for native records.
+    historical_policy_version: str | None = None
+    historical_decision: str | None = None
+    historical_measured_gain: float | None = None
+    historical_diagnostic_gain: float | None = None
+    historical_correctness_ok: bool | None = None
+    historical_reason: str | None = None
+    historical_outcome_preserved: bool = False
     reference_logits_raw: bytes | None = field(default=None, repr=False)
     candidate_logits_raw: bytes | None = field(default=None, repr=False)
     _token: object = field(default=None, repr=False, compare=False)
@@ -2439,9 +2657,40 @@ class VerifiedExperiment:
                 or float(self.min_gain) != policy["min_gain"] \
                 or float(self.noise_margin) != policy["noise_margin"]:
             raise ValueError("min_gain/noise_margin contradict fixed policy")
+        # historical fields are all-or-none and self-consistent
+        hist = (self.historical_policy_version, self.historical_decision,
+                self.historical_correctness_ok, self.historical_reason)
+        if any(v is not None for v in hist) or \
+                self.historical_outcome_preserved:
+            if any(v is None for v in hist):
+                raise ValueError("historical outcome fields incomplete")
+            _policy_for_version(self.historical_policy_version)
+            if self.historical_policy_version == policy["version"]:
+                raise ValueError("historical policy must predate record policy")
+            validate_decision_gain(self.historical_decision,
+                                   self.historical_measured_gain)
+            if self.historical_diagnostic_gain is not None and \
+                    not _valid_gain(self.historical_diagnostic_gain):
+                raise ValueError("historical diagnostic gain invalid")
+            if type(self.historical_correctness_ok) is not bool or \
+                    not isinstance(self.historical_reason, str):
+                raise ValueError("historical outcome fields invalid")
+            if type(self.historical_outcome_preserved) is not bool:
+                raise ValueError("historical_outcome_preserved must be bool")
+            if self.historical_outcome_preserved and (
+                    self.decision != self.historical_decision
+                    or self.correctness_ok !=
+                    self.historical_correctness_ok
+                    or self.reason != self.historical_reason):
+                raise ValueError(
+                    "preserved historical outcome contradicts record")
         efp = _evidence_fingerprint(wfp, tfp, self.logits,
                                     self.timing_samples, self.bench_rows,
-                                    plan=self.plan, policy=policy)
+                                    plan=self.plan, policy=policy,
+                                    candidate=self.candidate,
+                                    area=self.area,
+                                    gain_kind=self.gain_kind,
+                                    effort=self.effort)
         if self.evidence_fingerprint != efp:
             raise ValueError("evidence_fingerprint mismatch (immutable)")
         derived = _derive_outcome(
@@ -2450,21 +2699,32 @@ class VerifiedExperiment:
             workload=self.workload, treatment=self.treatment,
             logits=self.logits, timing_samples=self.timing_samples,
             bench_rows=self.bench_rows, plan=self.plan, policy=policy)
-        if derived["decision"] != self.decision:
+        preserved = self.historical_outcome_preserved
+        expected_decision = self.historical_decision if preserved \
+            else derived["decision"]
+        if expected_decision != self.decision:
             raise ValueError(f"decision {self.decision!r} contradicts "
                              f"evidence-derived {derived['decision']!r}")
-        dg, mg = derived["measured_gain"], self.measured_gain
+        dg = self.historical_measured_gain if preserved \
+            else derived["measured_gain"]
+        mg = self.measured_gain
         if (dg is None) != (mg is None) or (
                 dg is not None and not math.isclose(float(mg), dg,
                                                     rel_tol=1e-12, abs_tol=1e-15)):
             raise ValueError(f"measured_gain {mg!r} contradicts "
                              f"sample-derived {dg!r}")
-        if derived["reason"] != self.reason:
+        expected_reason = self.historical_reason if preserved \
+            else derived["reason"]
+        if expected_reason != self.reason:
             raise ValueError("reason contradicts evidence-derived reason")
+        expected_correct = self.historical_correctness_ok if preserved \
+            else derived["correctness_ok"]
         if type(self.correctness_ok) is not bool or \
-                self.correctness_ok != derived["correctness_ok"]:
+                self.correctness_ok != expected_correct:
             raise ValueError("correctness_ok contradicts evidence")
-        dd, md = derived["diagnostic_gain"], self.diagnostic_gain
+        dd = self.historical_diagnostic_gain if preserved \
+            else derived["diagnostic_gain"]
+        md = self.diagnostic_gain
         if (dd is None) != (md is None) or (
                 dd is not None and not math.isclose(float(md), dd,
                                                     rel_tol=1e-12, abs_tol=1e-15)):
@@ -2506,7 +2766,11 @@ class VerifiedExperiment:
             if not meta["ok"] or not meta["argmax_match"] or any(
                     a != b for a, b in meta["argmax_rows"]):
                 raise ValueError("keep requires ok logits with matching argmax")
-            if _workload_vocab(self.workload) != meta["shape"][-1]:
+            try:
+                vocab = _workload_vocab(self.workload)
+            except ValueError:
+                vocab = None
+            if vocab != meta["shape"][-1] and not preserved:
                 raise ValueError("keep requires workload vocab == logits shape[-1]")
         return self
 
@@ -2557,7 +2821,22 @@ class VerifiedExperiment:
                 "baseline_tok_s": float(self.baseline_tok_s),
                 "candidate_tok_s": float(self.candidate_tok_s),
                 "baseline_stddev": float(self.baseline_stddev),
-                "candidate_stddev": float(self.candidate_stddev)}
+                "candidate_stddev": float(self.candidate_stddev),
+                **({"historical_policy_version":
+                    self.historical_policy_version,
+                    "historical_decision": self.historical_decision,
+                    "historical_measured_gain":
+                    (float(self.historical_measured_gain)
+                     if self.historical_measured_gain is not None else None),
+                    "historical_diagnostic_gain":
+                    (float(self.historical_diagnostic_gain)
+                     if self.historical_diagnostic_gain is not None else None),
+                    "historical_correctness_ok":
+                    self.historical_correctness_ok,
+                    "historical_reason": self.historical_reason,
+                    "historical_outcome_preserved":
+                    self.historical_outcome_preserved}
+                   if self.historical_policy_version is not None else {})}
 
     def canonical_json(self) -> str:
         return json.dumps(self.to_dict(), sort_keys=True,
@@ -2589,7 +2868,11 @@ class VerifiedExperiment:
         if missing:
             raise ValueError(f"experiment record missing {sorted(missing)}; "
                              "attempt_id and evidence are required, never invented")
-        unknown = set(d) - required - {"effort", "note", "plan", "bench_artifact_hashes"}
+        unknown = set(d) - required - {"effort", "note", "plan",
+            "bench_artifact_hashes", "historical_policy_version",
+            "historical_decision", "historical_measured_gain",
+            "historical_diagnostic_gain", "historical_correctness_ok",
+            "historical_reason", "historical_outcome_preserved"}
         if unknown:
             raise ValueError(f"unknown experiment record fields: {sorted(unknown)}")
         if d["state"] not in ("verified", "committed"):
@@ -2646,6 +2929,18 @@ class VerifiedExperiment:
                    policy_fingerprint=d["policy_fingerprint"],
                    reference_logits_raw=raws.get("reference"),
                    candidate_logits_raw=raws.get("candidate"),
+                   historical_policy_version=d.get(
+                       "historical_policy_version"),
+                   historical_decision=d.get("historical_decision"),
+                   historical_measured_gain=d.get(
+                       "historical_measured_gain"),
+                   historical_diagnostic_gain=d.get(
+                       "historical_diagnostic_gain"),
+                   historical_correctness_ok=d.get(
+                       "historical_correctness_ok"),
+                   historical_reason=d.get("historical_reason"),
+                   historical_outcome_preserved=d.get(
+                       "historical_outcome_preserved", False),
                    _token=_VERIFIER_TOKEN)
 
 # Legacy name: a record IS a verified experiment now.
@@ -2683,7 +2978,9 @@ class ExperimentVerifier:
             treatment_fingerprint=tfp,
             evidence_fingerprint=_evidence_fingerprint(
                 wfp, tfp, logits, draft.timing_samples, draft.bench_rows,
-                plan=draft.plan),
+                plan=draft.plan, candidate=draft.candidate,
+                area=draft.area, gain_kind=draft.gain_kind,
+                effort=draft.effort),
             baseline_tok_s=derived["baseline_tok_s"],
             candidate_tok_s=derived["candidate_tok_s"],
             baseline_stddev=derived["baseline_stddev"],
@@ -2848,9 +3145,13 @@ class ExperimentLedger:
         return full
 
     def _migrate_record(self, rec):
-        """Re-derive a prior-policy record under the current policy.
-        A keep that no longer meets strict evidence becomes a revert
-        with diagnostic gain only; nothing is grandfathered."""
+        """Re-derive a prior-policy record under the current policy,
+        preserving historical outcomes where the rules changed
+        meaning: a round-5 decision survives migration (it was valid
+        under the policy it was written with), and a round-6/7
+        audit-only revert keeps the learning penalty it carried
+        before the round-8 audit/learning split. A round-6/7/8 keep
+        that no longer meets strict evidence still downgrades."""
         derived = _derive_outcome(
             candidate=rec.candidate, area=rec.area,
             gain_kind=rec.gain_kind, effort=rec.effort,
@@ -2858,12 +3159,50 @@ class ExperimentLedger:
             logits=rec.logits, timing_samples=rec.timing_samples,
             bench_rows=rec.bench_rows, plan=rec.plan,
             policy=VERIFICATION_POLICY)
+        prior = rec.policy_version
+        historical_version = rec.historical_policy_version or prior
+        historical = {
+            "historical_policy_version": historical_version,
+            "historical_decision": (rec.historical_decision
+                                    if rec.historical_decision is not None
+                                    else rec.decision),
+            "historical_measured_gain": (
+                rec.historical_measured_gain
+                if rec.historical_policy_version is not None
+                else rec.measured_gain),
+            "historical_diagnostic_gain": (
+                rec.historical_diagnostic_gain
+                if rec.historical_policy_version is not None
+                else rec.diagnostic_gain),
+            "historical_correctness_ok": (
+                rec.historical_correctness_ok
+                if rec.historical_correctness_ok is not None
+                else rec.correctness_ok),
+            "historical_reason": (rec.historical_reason
+                                  if rec.historical_reason is not None
+                                  else rec.reason),
+        }
+        preserve = bool(
+            rec.historical_outcome_preserved
+            or historical_version == "gas-giant-verification/5"
+            or (historical_version in ("gas-giant-verification/6",
+                                       "gas-giant-verification/7")
+                and historical["historical_decision"] == "revert"
+                and not _evidence_complete(rec)))
+        outcome = historical if preserve else derived
         return replace(
-            rec, decision=derived["decision"],
-            measured_gain=derived["measured_gain"],
-            diagnostic_gain=derived["diagnostic_gain"],
-            correctness_ok=derived["correctness_ok"],
-            reason=derived["reason"],
+            rec,
+            decision=(outcome["historical_decision"] if preserve
+                      else derived["decision"]),
+            measured_gain=(outcome["historical_measured_gain"]
+                           if preserve else derived["measured_gain"]),
+            diagnostic_gain=(outcome["historical_diagnostic_gain"]
+                             if preserve
+                             else derived["diagnostic_gain"]),
+            correctness_ok=(outcome["historical_correctness_ok"]
+                            if preserve else derived["correctness_ok"]),
+            reason=(outcome["historical_reason"] if preserve
+                    else derived["reason"]),
             baseline_tok_s=derived["baseline_tok_s"],
             candidate_tok_s=derived["candidate_tok_s"],
             baseline_stddev=derived["baseline_stddev"],
@@ -2874,9 +3213,12 @@ class ExperimentLedger:
             evidence_fingerprint=_evidence_fingerprint(
                 rec.workload_fingerprint, rec.treatment_fingerprint,
                 rec.logits, rec.timing_samples, rec.bench_rows,
-                plan=rec.plan, policy=VERIFICATION_POLICY),
+                plan=rec.plan, policy=VERIFICATION_POLICY,
+                candidate=rec.candidate, area=rec.area,
+                gain_kind=rec.gain_kind, effort=rec.effort),
             min_gain=VERIFICATION_POLICY["min_gain"],
-            noise_margin=VERIFICATION_POLICY["noise_margin"])
+            noise_margin=VERIFICATION_POLICY["noise_margin"],
+            historical_outcome_preserved=preserve, **historical)
 
     def _expected_reservations(self, recs):
         """measurement_id -> (measurement_fp, evidence_fp, attempt_id)
@@ -2919,9 +3261,14 @@ class ExperimentLedger:
                                  f"unparseable/duplicate keys: {e}")
             if isinstance(d, dict) and d.get("attempt_id") != pk:
                 raise ValueError("SQLite PK != embedded attempt_id")
-            if not isinstance(d, dict) or d.get("state") not in (
-                    "verified", "committed"):
-                continue  # legacy unverified row never teaches
+            if not isinstance(canon, str) or not isinstance(d, dict) \
+                    or d.get("state") not in ("verified", "committed"):
+                # A corrupted audit record is relational corruption:
+                # it raises, it is never silently skipped (skipping
+                # would erase audit history and diverge live/replay).
+                raise ValueError(
+                    f"experiment record {pk!r} corrupted: canonical "
+                    "record is not a verified/committed experiment")
             rec = VerifiedExperiment.from_dict(d)
             # columns must agree with the embedded record, exactly
             col_expect = {
