@@ -60,6 +60,50 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 10 — expert round-9 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 9: 472/472 bundled, prior adversarial 208/276, new
+adversarial 6/17, round-8 harness 15/19. Verification policy bumped
+to `gas-giant-verification/10` (v5/v6/v7/v8/v9 retained for
+migration).
+
+**Test-count discrepancy, noted:** round-9 benchmarks and this
+file said 474 tests; the actual suite was 472 (446 prior + 26 new;
+474 was an arithmetic error). Round-10 counts below are measured,
+not derived.
+
+- Historical outcome fields are evidence-bound: they must equal
+  the outcome re-derived from the record's own evidence under the
+  historical policy (decision, gains, correctness, reason).
+  Forged historical keeps/gains/correctness cannot override
+  evidence, preserved outcomes must be preservation-eligible
+  (round-5 outcomes, valid historical losses, pre-round-8 audit
+  penalties), and a failed/missing historical outcome earns no
+  performance reward.
+- Historical metadata alias corruption: migration rewrites an
+  attempt alias only when its canonical record migrated in the
+  same load and the stored identity is exactly the pre-migration
+  identity; measurement reservations are likewise bound to
+  pre/post-migration records. Tampering is never laundered by an
+  unrelated record's migration.
+- Fractional credit is fresh-execution performance only: learning
+  gain/failure are recomputed from the new candidate executions'
+  own samples. Old fast executions cannot reward new slow ones
+  (blended keep, fractional failure), and old slow cannot bury
+  new fast.
+- Concurrent commits: brain sync/commit/learn and ledger
+  schema/append/read/export are serialized cross-process with
+  file locks (plus per-brain thread lock), so live state agrees
+  with replay under concurrent threads and processes.
+- Migration complete for rounds 5/6/7/8/9: valid losses keep
+  learning in every era, audit penalties only pre-round-8,
+  correctness failures never reward, later keeps failing current
+  strict evidence downgrade and are never resurrected by a later
+  policy bump, strictness is judged by each policy's own flags.
+
+506 tests pass (472 prior + 34 new round-10 adversarial tests).
+
 ## Round 9 — expert round-8 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.

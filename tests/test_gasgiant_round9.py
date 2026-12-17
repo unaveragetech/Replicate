@@ -265,7 +265,8 @@ def _downgrade(db, version, mutate=None):
     d["evidence_fingerprint"] = gg._evidence_fingerprint(
         d["workload_fingerprint"], d["treatment_fingerprint"],
         d["logits"], d["timing_samples"], d["bench_rows"],
-        plan=plan, policy=policy)
+        plan=plan, policy=policy, candidate=d["candidate"],
+        area=d["area"], gain_kind=d["gain_kind"], effort=d["effort"])
     if version == "gas-giant-verification/5":
         d.pop("plan", None); d.pop("bench_artifact_hashes", None)
     con = sqlite3.connect(db)
@@ -289,7 +290,7 @@ def test_round5_migration_preserves_historical_decision(tmp_path):
     _downgrade(db, "gas-giant-verification/5", strip)
     replayed = GasGiantBrain(db)
     rec = ExperimentLedger(db).get("old5")
-    assert rec.policy_version == "gas-giant-verification/9"
+    assert rec.policy_version == "gas-giant-verification/10"
     assert rec.historical_policy_version == "gas-giant-verification/5"
     assert rec.decision == "keep"  # historical decision, not downgraded
     assert rec.measured_gain == pytest.approx(0.2)

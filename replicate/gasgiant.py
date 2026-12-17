@@ -17,7 +17,7 @@ locally with random weights (see ``synthetic_model_spec``); a real
 model is never required to verify kernels or measure tok/s.
 """
 from __future__ import annotations
-import base64, hashlib, json, math, os, sqlite3, struct, tempfile, time, uuid, zipfile
+import base64, contextlib, fcntl, types, hashlib, json, math, os, sqlite3, struct, tempfile, threading, time, uuid, zipfile
 from decimal import Decimal, InvalidOperation
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -41,7 +41,7 @@ DECISIONS = ("keep", "revert")
 # Immutable (MappingProxyType): mutating the policy in-process to
 # loosen tolerances is impossible; assignment raises TypeError.
 VERIFICATION_POLICY = MappingProxyType({
-    "version": "gas-giant-verification/9",
+    "version": "gas-giant-verification/10",
     "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
     "min_gain": 0.01, "noise_margin": 0.0,
     "min_samples_per_arm": 3,
@@ -64,11 +64,42 @@ VERIFICATION_POLICY = MappingProxyType({
     "unplanned_treatment_contradiction_enforced": True,
     "corrupted_audit_record_raises": True,
     "historical_migration_learning_preserved": True,
+    "historical_outcome_evidence_bound": True,
+    "historical_assertion_no_reward": True,
+    "alias_migration_identity_bound": True,
+    "fresh_execution_performance_credit": True,
+    "concurrent_commit_locking": True,
+    "migration_complete_5_6_7_8_9": True,
 })
 # Prior fixed policies, retained ONLY so an old ledger can be validated
 # under the rules it was written with and then migrated (re-derived
 # under the current policy) on replay. New drafts always use current.
 _PRIOR_POLICIES = {
+    "gas-giant-verification/9": MappingProxyType({
+        "version": "gas-giant-verification/9",
+        "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
+        "min_gain": 0.01, "noise_margin": 0.0,
+        "min_samples_per_arm": 3,
+        "require_bench_rows": True, "require_model_sha256": True,
+        "require_measurement_ids": True,
+        "require_treatment_build_identity": True,
+        "require_original_bench_artifacts": True,
+        "strict_all_original_records": True,
+        "per_execution_measurement_identity": True,
+        "plan_treatment_values_enforced": True,
+        "learning_keyed_measurement_set": True,
+        "valid_losses_reserve_measurements": True,
+        "malformed_audit_no_ranking_penalty": True,
+        "plan_flags_execution_evidence": True,
+        "controlled_workload_fields_required": True,
+        "per_execution_learning_credit": True,
+        "evidence_identity_includes_candidate_fields": True,
+        "malformed_vocab_audit_only": True,
+        "plan_flat_treatment_enforced": True,
+        "unplanned_treatment_contradiction_enforced": True,
+        "corrupted_audit_record_raises": True,
+        "historical_migration_learning_preserved": True,
+    }),
     "gas-giant-verification/8": MappingProxyType({
         "version": "gas-giant-verification/8",
         "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
@@ -392,6 +423,26 @@ def treatment_fingerprint(treatment) -> str:
     baseline/candidate share a workload fingerprint and differ here."""
     return _descriptor_fingerprint(treatment, "treatment")
 
+
+@contextlib.contextmanager
+def _file_lock(path):
+    """Cross-process exclusive lock (flock) serializing a whole
+    sync -> commit -> learn cycle. SQLite BEGIN IMMEDIATE alone
+    serializes the write, not the brain's read-modify-learn around
+    it: two concurrent brains could both sync stale state, commit
+    overlapping executions, and each learn full credit live while
+    replay learns fractional credit. The lock file is a sidecar;
+    it carries no data."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try: fcntl.flock(fd, fcntl.LOCK_UN)
+        finally: os.close(fd)
+
 # ---------------------------------------------------------------- decision model
 class GasGiantBrain:
     """Tiny online bandit over candidate areas. Prior from catalogue,
@@ -430,10 +481,37 @@ class GasGiantBrain:
         self._candidate_executions_credited = set()
         self._measurement_seen = {}       # measurement_id -> measurement fp
         self._ledger_signature = None
-        self._replay()
+        self._lock = threading.RLock()
+        self._lock_depth = 0
+        with self._locked():
+            self._replay()
 
     def _ledger(self):
         return ExperimentLedger(self._sqlite_path)
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """Serialize this brain (threads) and every brain/ledger
+        user of the same DB (processes) for a full sync/commit/
+        learn cycle, so live state always agrees with replay even
+        under concurrent commits. Reentrant per instance."""
+        if getattr(self, "_lock", None) is None:
+            self._lock = threading.RLock()
+            self._lock_depth = 0
+        if getattr(self, "_sqlite_path", None) is None:
+            yield
+            return
+        with self._lock:
+            if self._lock_depth:
+                self._lock_depth += 1
+                try: yield
+                finally: self._lock_depth -= 1
+            else:
+                with _file_lock(Path(str(self._sqlite_path)
+                                     + ".brain.lock")):
+                    self._lock_depth = 1
+                    try: yield
+                    finally: self._lock_depth = 0
 
     # -- replay: only records read back from SQLite (raw logits
     # recomputed from the artifact store) teach
@@ -557,22 +635,31 @@ class GasGiantBrain:
                     self._measurement_seen[m] = mfp
             return False
         if _historical_learning(rec) and \
-                rec.historical_policy_version in (
-                    "gas-giant-verification/6",
-                    "gas-giant-verification/7"):
-            # Historical audit penalty is preserved in full, but it
-            # does not consume execution credit: a corrected valid
-            # resubmission of the same executions can still learn.
+                rec.historical_measured_gain is None:
+            # Historical audit/correctness penalty is preserved in
+            # full, but it does not consume execution credit: a
+            # corrected valid resubmission of the same executions
+            # can still learn. A failed/missing historical outcome
+            # earns no performance reward, ever.
             credit = 1.0
             consume_credit = False
         else:
             consume_credit = True
         key = (rec.area, rec.gain_kind)
+        # Performance credit is fresh-execution performance only:
+        # never the blended measured gain when some executions are
+        # reused, never a historical assertion, never on a
+        # correctness failure or a missing measured gain.
+        fresh_gain = None
+        if rec.correctness_ok and rec.measured_gain is not None:
+            fresh_gain = _fresh_candidate_gain(rec, new_executions)
+            if fresh_gain is None and credit >= 1.0:
+                fresh_gain = float(rec.measured_gain)
         # compute before mutating, so a bad record changes nothing
         gain_entry = None
-        if rec.measured_gain is not None:
+        if fresh_gain is not None:
             s_, n = self.area_gain.get(key, [0.0, 0.0])
-            total = s_ + credit * float(rec.measured_gain)
+            total = s_ + credit * fresh_gain
             if not math.isfinite(total):
                 raise ValueError("derived gain sum is not finite")
             gain_entry = [total, n + credit]
@@ -586,14 +673,21 @@ class GasGiantBrain:
         self.area_attempts[key] = self.area_attempts.get(key, 0.0) + credit
         if gain_entry is not None:
             self.area_gain[key] = gain_entry
-        if rec.decision == "revert":
+        # Failure follows fresh performance when it can be
+        # isolated: old fast executions cannot turn new slow ones
+        # into a success, nor old slow ones bury new fast ones.
+        if fresh_gain is not None:
+            failed = fresh_gain < VERIFICATION_POLICY["min_gain"]
+        else:
+            failed = rec.decision == "revert"
+        if failed:
             self.area_fail[key] = self.area_fail.get(key, 0.0) + credit
         if not rec.correctness_ok:
             self.area_correctness_fail[key] = \
                 self.area_correctness_fail.get(key, 0.0) + credit
         return True
 
-    def learn(self, attempt_id) -> bool:
+    def _learn_locked(self, attempt_id) -> bool:
         """Learn ONLY by committed attempt ID, read back from the
         SQLite ledger (raw logits recomputed from artifacts). Passing
         a record object/dict — e.g. a serialized verified record with
@@ -615,7 +709,7 @@ class GasGiantBrain:
         return learned or (not known_before
                            and rec.attempt_id in self._attempts)
 
-    def submit(self, draft) -> "VerifiedExperiment":
+    def _submit_locked(self, draft) -> "VerifiedExperiment":
         """Draft -> verify -> commit to SQLite -> read back by attempt
         ID (recomputing raw logits) -> learn from the read-back record.
         Retry of the same attempt/evidence is idempotent."""
@@ -632,7 +726,7 @@ class GasGiantBrain:
         self._ledger_signature = self._signature()
         return read_back
 
-    def record(self, item, **kw):
+    def _record_locked(self, item, **kw):
         """Pipeline entry point: an ExperimentDraft (verify, commit,
         read back, learn), a committed attempt ID (read back, learn),
         or a VerifiedExperiment whose attempt ID + identity must match
@@ -642,9 +736,9 @@ class GasGiantBrain:
                              f"({sorted(kw)}); submit an ExperimentDraft "
                              "carrying logits + timing-sample evidence")
         if isinstance(item, ExperimentDraft):
-            return self.submit(item)
+            return self._submit_locked(item)
         if isinstance(item, str):
-            self.learn(item)
+            self._learn_locked(item)
             return self._ledger().get(item)
         if isinstance(item, VerifiedExperiment):
             self._sync_from_ledger()
@@ -661,7 +755,7 @@ class GasGiantBrain:
         raise ValueError("record requires an ExperimentDraft or a committed "
                          "attempt ID")
 
-    def export_jsonl(self, path) -> int:
+    def _export_jsonl_locked(self, path) -> int:
         """Export committed records (with raw-logits artifacts embedded
         base64) from SQLite. Never overwrites the ledger/label."""
         dest = Path(path)
@@ -673,7 +767,7 @@ class GasGiantBrain:
         self._sync_from_ledger()
         return self._ledger().export_jsonl(dest)
 
-    def fail_rate(self, area, gain_kind="end_to_end_tok_s",
+    def _fail_rate_locked(self, area, gain_kind="end_to_end_tok_s",
                   _sync=True) -> float:
         if _sync:
             self._sync_from_ledger()
@@ -681,7 +775,7 @@ class GasGiantBrain:
         attempts = self.area_attempts.get(key, 0)
         if attempts <= 0: return 0.0
         return min(1.0, max(0.0, self.area_fail.get(key, 0) / attempts))
-    def score(self, c: Candidate, _sync=True) -> float:
+    def _score_locked(self, c: Candidate, _sync=True) -> float:
         if _sync:
             self._sync_from_ledger()
         validate_candidate_fields(expected_gain=c.expected_gain, risk=c.risk,
@@ -693,13 +787,42 @@ class GasGiantBrain:
             raise ValueError("derived posterior gain is not finite")
         denom = 0.2 + float(c.effort)
         return (posterior * (1 - float(c.risk)) / denom
-                - 0.05 * self.fail_rate(c.area, c.gain_kind,
+                - 0.05 * self._fail_rate_locked(c.area, c.gain_kind,
                                         _sync=False) / denom)
-    def rank(self, candidates=CATALOGUE):
+    def _rank_locked(self, candidates=CATALOGUE):
         self._sync_from_ledger()
-        return sorted(((self.score(c, _sync=False), c)
+        return sorted(((self._score_locked(c, _sync=False), c)
                        for c in candidates),
                       key=lambda t: t[0], reverse=True)
+
+    # Public entry points hold the cross-process lock for the whole
+    # cycle; the _*_locked bodies assume it is held.
+    def learn(self, attempt_id) -> bool:
+        with self._locked():
+            return self._learn_locked(attempt_id)
+    def submit(self, draft) -> "VerifiedExperiment":
+        with self._locked():
+            return self._submit_locked(draft)
+    def record(self, item, **kw):
+        with self._locked():
+            return self._record_locked(item, **kw)
+    def export_jsonl(self, path) -> int:
+        with self._locked():
+            return self._export_jsonl_locked(path)
+    def fail_rate(self, area, gain_kind="end_to_end_tok_s",
+                  _sync=True) -> float:
+        if not _sync:
+            return self._fail_rate_locked(area, gain_kind, _sync=False)
+        with self._locked():
+            return self._fail_rate_locked(area, gain_kind, _sync=True)
+    def score(self, c: Candidate, _sync=True) -> float:
+        if not _sync:
+            return self._score_locked(c, _sync=False)
+        with self._locked():
+            return self._score_locked(c, _sync=True)
+    def rank(self, candidates=CATALOGUE):
+        with self._locked():
+            return self._rank_locked(candidates)
 
 # ---------------------------------------------------------------- gate
 def decide(*, correctness_ok, baseline_tok_s, candidate_tok_s,
@@ -1808,6 +1931,46 @@ def _arm_measurement_fingerprints(bench_rows, arm):
         return {}
     return _measurement_fingerprints({arm: bench_rows.get(arm)})
 
+
+def _fresh_candidate_gain(rec, new_executions):
+    """Performance of ONLY the fresh candidate executions, vs the
+    baseline mean. Fractional credit applied to the blended
+    measured gain let old fast executions reward new slow ones
+    (the blended mean stayed positive while every new execution
+    lost). Learning performance is therefore recomputed from the
+    new executions' own original samples; if they cannot be
+    isolated, there is no performance reward at all."""
+    if not new_executions:
+        return None
+    row = _thaw(rec.bench_rows).get("candidate") if isinstance(
+        rec.bench_rows, (dict, MappingProxyType)) else None
+    records = row.get("records") if isinstance(row, dict) else None
+    if not isinstance(records, list) or not records:
+        return None
+    fingerprints = _arm_measurement_fingerprints(rec.bench_rows,
+                                                 "candidate")
+    samples, found = [], set()
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        mid = _record_measurement_id(record)
+        key = (mid, fingerprints.get(mid))
+        if key not in new_executions:
+            continue
+        vals = record.get("samples_ts")
+        if not isinstance(vals, list) or not vals or any(
+                not _finite_number(v) or float(v) <= 0 for v in vals):
+            return None
+        samples += [float(v) for v in vals]
+        found.add(key)
+    if found != set(new_executions) or not samples:
+        return None
+    baseline = float(rec.baseline_tok_s)
+    if not _finite_number(baseline) or baseline <= 0:
+        return None
+    gain = _mean(samples) / baseline - 1.0
+    return gain if _valid_gain(gain) else None
+
 def _measurement_set_key(bench_rows):
     """Learning identity: the candidate-arm measurement set itself.
     Reusing the same candidate executions -- even under a changed
@@ -1867,7 +2030,12 @@ def _bench_row_problems(row, arm, workload, samples, treatment=None, plan=None, 
     if not isinstance(row, (dict, MappingProxyType)) or not row:
         return [f"{arm} bench row missing"]
     row = _thaw(row); problems = []
-    strict = policy is None or _policy_is_current(policy)
+    # Strictness is a property of the policy the record was written
+    # under, not of "current": deriving a historical outcome under
+    # its own policy must apply that era's rules exactly.
+    _pol = VERIFICATION_POLICY if policy is None else policy
+    strict = bool(_pol.get("strict_all_original_records"))
+    controlled = bool(_pol.get("controlled_workload_fields_required"))
     rw = row.get("workload")
     if not isinstance(rw, dict) or not rw:
         return [f"{arm} bench row has no workload descriptor"]
@@ -1892,7 +2060,7 @@ def _bench_row_problems(row, arm, workload, samples, treatment=None, plan=None, 
                workload.get("model_sha256")) if x is not None}
     if len(hashes) != 1:
         problems.append(f"{arm} model hash disagreement {sorted(hashes)}")
-    if strict:
+    if controlled:
         problems += _controlled_workload_problems(
             rw, f"{arm} bench row workload")
         for f in CONTROLLED_WORKLOAD_FIELDS:
@@ -2079,8 +2247,12 @@ def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
     performance reward (diagnostic gain only)."""
     problems = []
     w, t = _thaw(workload), _thaw(treatment)
-    strict = policy is None or _policy_is_current(policy)
     policy = VERIFICATION_POLICY if policy is None else policy
+    strict = bool(policy.get("plan_treatment_values_enforced"))
+    flat_strict = bool(policy.get(
+        "plan_flat_treatment_enforced"))
+    controlled = bool(policy.get(
+        "controlled_workload_fields_required"))
     # candidate ID / area match treatment (and catalogue when known)
     if t.get("candidate") != candidate:
         problems.append(f"treatment candidate {t.get('candidate')!r} != "
@@ -2125,7 +2297,7 @@ def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
             problems.append(f"treatment {arm} executable_sha256 invalid")
         if commit is not None and (not isinstance(commit, str) or not commit):
             problems.append(f"treatment {arm} build_commit invalid")
-    if strict:
+    if flat_strict:
         # Flat and unplanned treatment declarations are enforced too:
         # candidate_flags/baseline_flags (or a top-level flags) that
         # the plan forbids, or that contradict the bench execution
@@ -2251,7 +2423,7 @@ def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
                     f"logits coverage {rows_covered} rows < declared "
                     f"{required_rows} rows")
     # workload completeness
-    if strict:
+    if controlled:
         problems += _controlled_workload_problems(w)
     sha = w.get("model_sha256")
     if not isinstance(sha, str) or len(sha) != 64 or any(
@@ -2364,14 +2536,16 @@ def _derive_outcome(*, candidate, area, gain_kind, effort, workload,
     return {**gate, "diagnostic_gain": None,
             "correctness_ok": True, **stats}
 
-def _evidence_complete(rec) -> bool:
-    """Complete, well-formed evidence (whatever the outcome).
-    A valid loss -- complete evidence that lost on gain/noise or
-    correctness -- is a real measurement: it reserves its
-    measurement identity and teaches. Malformed/incomplete evidence
-    is audit-only: it reserves nothing and carries no ranking
-    penalty. Prior-policy records are judged under current rules
-    after migration, so this always uses the current policy."""
+def _evidence_complete(rec, policy=None) -> bool:
+    """Complete, well-formed evidence (whatever the outcome), under
+    the given policy (current by default). A valid loss -- complete
+    evidence that lost on gain/noise or correctness -- is a real
+    measurement: it reserves its measurement identity and teaches.
+    Malformed/incomplete evidence is audit-only: it reserves
+    nothing and carries no ranking penalty. Historical records are
+    judged under their historical policy when asked, so migration
+    can tell a valid historical loss from a historical audit."""
+    policy = VERIFICATION_POLICY if policy is None else policy
     try:
         meta = _validate_logits_metadata(rec.logits, require_evidence=True)
         problems = _evidence_problems(
@@ -2379,23 +2553,55 @@ def _evidence_complete(rec) -> bool:
             gain_kind=rec.gain_kind, effort=rec.effort,
             workload=rec.workload, treatment=rec.treatment,
             timing_samples=rec.timing_samples, bench_rows=rec.bench_rows,
-            plan=rec.plan, policy=VERIFICATION_POLICY,
+            plan=rec.plan, policy=policy,
             logits_shape=meta["shape"])
     except Exception:
         return False
     return not problems
 
+_HISTORICAL_VERSIONS = ("gas-giant-verification/5",
+                        "gas-giant-verification/6",
+                        "gas-giant-verification/7",
+                        "gas-giant-verification/8",
+                        "gas-giant-verification/9")
+
+def _historical_policy(rec):
+    version = getattr(rec, "historical_policy_version", None)
+    return _policy_for_version(version) if version else None
+
+def _historical_valid(rec) -> bool:
+    """Evidence was complete under the historical policy: a valid
+    historical outcome (keep or valid loss), not an audit record."""
+    policy = _historical_policy(rec)
+    return policy is not None and _evidence_complete(rec, policy)
+
+def _historical_preserve_eligible(rec) -> bool:
+    """May migration preserve this historical outcome as the record
+    outcome? Round-5 decisions survive (valid under the rules they
+    were written with, before the strict-evidence era). Later keeps
+    that fail current strict evidence downgrade -- a historical
+    keep assertion can never override current evidence. Historical
+    reverts preserve their learning: valid losses always, audit
+    reverts only from before the round-8 audit/learning split."""
+    version = getattr(rec, "historical_policy_version", None)
+    decision = getattr(rec, "historical_decision", None)
+    if version not in _HISTORICAL_VERSIONS or decision is None:
+        return False
+    if version == "gas-giant-verification/5":
+        return True
+    if decision != "revert":
+        return False
+    if _historical_valid(rec):
+        return True
+    return version in ("gas-giant-verification/6",
+                       "gas-giant-verification/7")
+
 def _historical_learning(rec) -> bool:
-    """A migrated record whose historical outcome is preserved:
-    round-5 decisions survive migration, and round-6/7 audit-only
-    reverts keep the learning penalty they carried when written
-    (the audit/learning split arrived in round 8; migration must
-    not retroactively erase historical learning)."""
+    """A migrated record whose historical outcome is preserved and
+    eligible: its learning (reward or penalty) survives migration
+    instead of being erased or invented by current rules."""
     return bool(getattr(rec, "historical_outcome_preserved", False)
-                and getattr(rec, "historical_policy_version", None) in (
-                    "gas-giant-verification/5",
-                    "gas-giant-verification/6",
-                    "gas-giant-verification/7"))
+                and _historical_preserve_eligible(rec))
 
 def _audit_only(rec) -> bool:
     return not _evidence_complete(rec) and not _historical_learning(rec)
@@ -2403,12 +2609,11 @@ def _audit_only(rec) -> bool:
 def _reserves_measurements(rec) -> bool:
     if rec.decision == "keep" or _evidence_complete(rec):
         return True
-    # A preserved round-5 outcome was a valid measurement under the
-    # rules it was written with; it reserves its identity. Round-6/7
-    # audit reverts reserved nothing then and reserve nothing now.
-    return bool(_historical_learning(rec)
-                and rec.historical_policy_version ==
-                "gas-giant-verification/5")
+    # A preserved historical outcome that was a valid measurement
+    # under its own policy reserves its identity; a preserved
+    # historical audit revert reserved nothing then and reserves
+    # nothing now.
+    return bool(_historical_learning(rec) and _historical_valid(rec))
 
 def _evidence_fingerprint(workload_fp, treatment_fp, logits, samples,
                           bench_rows, plan=None, policy=None,
@@ -2665,7 +2870,10 @@ class VerifiedExperiment:
             if any(v is None for v in hist):
                 raise ValueError("historical outcome fields incomplete")
             _policy_for_version(self.historical_policy_version)
-            if self.historical_policy_version == policy["version"]:
+            def _ver(v):
+                try: return int(str(v).rsplit("/", 1)[1])
+                except Exception: return -1
+            if _ver(self.historical_policy_version) >= _ver(policy["version"]):
                 raise ValueError("historical policy must predate record policy")
             validate_decision_gain(self.historical_decision,
                                    self.historical_measured_gain)
@@ -2699,6 +2907,51 @@ class VerifiedExperiment:
             workload=self.workload, treatment=self.treatment,
             logits=self.logits, timing_samples=self.timing_samples,
             bench_rows=self.bench_rows, plan=self.plan, policy=policy)
+        if self.historical_policy_version is not None:
+            # Historical outcome fields are evidence-bound, never
+            # assertions: they must equal the outcome derived from
+            # this record's evidence under the historical policy.
+            # A forged historical keep/gain/correctness/reason --
+            # however self-consistent -- cannot override evidence,
+            # and a failed/missing historical outcome earns nothing.
+            hist_derived = _derive_outcome(
+                candidate=self.candidate, area=self.area,
+                gain_kind=self.gain_kind, effort=self.effort,
+                workload=self.workload, treatment=self.treatment,
+                logits=self.logits, timing_samples=self.timing_samples,
+                bench_rows=self.bench_rows, plan=self.plan,
+                policy=_policy_for_version(
+                    self.historical_policy_version))
+            for field_name, want in (
+                    ("historical_decision", hist_derived["decision"]),
+                    ("historical_correctness_ok",
+                     hist_derived["correctness_ok"]),
+                    ("historical_reason", hist_derived["reason"])):
+                if getattr(self, field_name) != want:
+                    raise ValueError(
+                        f"{field_name} contradicts evidence-derived "
+                        f"historical outcome {want!r}")
+            for field_name, want in (
+                    ("historical_measured_gain",
+                     hist_derived["measured_gain"]),
+                    ("historical_diagnostic_gain",
+                     hist_derived["diagnostic_gain"])):
+                got = getattr(self, field_name)
+                if (got is None) != (want is None) or (
+                        got is not None and (
+                            not _finite_number(got)
+                            or not math.isclose(float(got), want,
+                                                rel_tol=1e-12,
+                                                abs_tol=1e-15))):
+                    raise ValueError(
+                        f"{field_name} contradicts evidence-derived "
+                        f"historical outcome {want!r}")
+            if self.historical_outcome_preserved and \
+                    not _historical_preserve_eligible(self):
+                raise ValueError(
+                    "preserved historical outcome is not eligible "
+                    "for preservation (historical assertions cannot "
+                    "override current evidence)")
         preserved = self.historical_outcome_preserved
         expected_decision = self.historical_decision if preserved \
             else derived["decision"]
@@ -3019,9 +3272,16 @@ class ExperimentLedger:
     and rewritten, so an old database replays instead of bricking."""
     def __init__(self, path):
         self.path = Path(path)
+        # Schema creation/migration is serialized cross-process:
+        # concurrent first-open cannot race CREATE/ALTER.
+        with _file_lock(Path(str(self.path) + ".ledger.lock")):
+            self._schema_init()
+
+    def _schema_init(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._schema_migrated = False
         self._added_columns = set()
+        self._added_tables = set()
         with self._connect() as con:
             tables = {r[0] for r in con.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -3066,6 +3326,7 @@ class ExperimentLedger:
                     identity_json TEXT NOT NULL)""")):
                 if table not in tables:
                     self._schema_migrated = True
+                    self._added_tables.add(table)
                 con.execute(ddl)
             mcols = {r[1] for r in con.execute(
                 "PRAGMA table_info(measurement_ids)")}
@@ -3148,10 +3409,13 @@ class ExperimentLedger:
         """Re-derive a prior-policy record under the current policy,
         preserving historical outcomes where the rules changed
         meaning: a round-5 decision survives migration (it was valid
-        under the policy it was written with), and a round-6/7
-        audit-only revert keeps the learning penalty it carried
-        before the round-8 audit/learning split. A round-6/7/8 keep
-        that no longer meets strict evidence still downgrades."""
+        under the policy it was written with), valid historical
+        losses keep their learning, and a round-6/7 audit-only
+        revert keeps the learning penalty it carried before the
+        round-8 audit/learning split (round-8/9 audits gain no
+        retroactive penalty). A later keep that no longer meets
+        strict evidence still downgrades, and historical fields
+        must equal the evidence-derived historical outcome."""
         derived = _derive_outcome(
             candidate=rec.candidate, area=rec.area,
             gain_kind=rec.gain_kind, effort=rec.effort,
@@ -3182,13 +3446,30 @@ class ExperimentLedger:
                                   if rec.historical_reason is not None
                                   else rec.reason),
         }
-        preserve = bool(
-            rec.historical_outcome_preserved
-            or historical_version == "gas-giant-verification/5"
-            or (historical_version in ("gas-giant-verification/6",
-                                       "gas-giant-verification/7")
-                and historical["historical_decision"] == "revert"
-                and not _evidence_complete(rec)))
+        # Preserve only what migration may preserve, and only once:
+        # a record that already carries historical fields keeps its
+        # preserved flag exactly (a downgraded keep is never
+        # resurrected by a later policy bump); a fresh prior-policy
+        # record preserves per _historical_preserve_eligible --
+        # round-5 outcomes, valid historical losses (5/6/7/8/9),
+        # and pre-round-8 audit penalties. Later keeps failing
+        # current strict evidence downgrade.
+        if rec.historical_policy_version is not None:
+            preserve = bool(rec.historical_outcome_preserved)
+        else:
+            # Namespace probe, not replace(): the historical policy
+            # equals the record's own prior policy at this instant,
+            # which validate() rightly rejects on a real record.
+            probe = types.SimpleNamespace(
+                candidate=rec.candidate, area=rec.area,
+                gain_kind=rec.gain_kind, effort=rec.effort,
+                workload=rec.workload, treatment=rec.treatment,
+                logits=rec.logits, timing_samples=rec.timing_samples,
+                bench_rows=rec.bench_rows, plan=rec.plan,
+                historical_policy_version=historical_version,
+                historical_decision=historical["historical_decision"],
+                historical_outcome_preserved=False)
+            preserve = _historical_preserve_eligible(probe)
         outcome = historical if preserve else derived
         return replace(
             rec,
@@ -3248,6 +3529,7 @@ class ExperimentLedger:
             " measured_gain, ts, state, evidence_fingerprint"
             " FROM experiment_records ORDER BY rowid").fetchall()  # insertion order: ts may be out of order, reservations are first-come
         recs, seen_evidence, migrated_any = [], {}, False
+        pre_recs, pre_identity, migrated_ids = [], {}, set()
         for row in rows:
             (pk, canon, wfp, tfp, decision, area, gain_kind,
              measured_gain, ts, state_col, efp_col) = row
@@ -3320,9 +3602,13 @@ class ExperimentLedger:
                     "records (dedup must alias, not duplicate)")
             seen_evidence[rec.evidence_fingerprint] = rec.attempt_id
             full = self._recompute(con, rec)
+            pre_recs.append(full._with_state(ExperimentState.COMMITTED))
+            pre_identity[full.attempt_id] = \
+                self._experiment_identity(full)
             if prior_policy:
                 full = self._migrate_record(full)
                 migrated_any = True
+                migrated_ids.add(full.attempt_id)
                 con.execute(
                     "UPDATE experiment_records SET canonical_json=?,"
                     " decision=?, measured_gain=?, state=?,"
@@ -3380,7 +3666,15 @@ class ExperimentLedger:
                                  "missing canonical attempt (relational)")
             want = self._experiment_identity(canonical)
             if identity != want:
-                if migrated_any:
+                # Migration may rewrite an alias ONLY when the
+                # canonical record itself migrated in this load
+                # and the stored identity is exactly its
+                # pre-migration identity (historical metadata
+                # included). Any other mismatch -- including a
+                # tampered historical field laundered by an
+                # unrelated record's migration -- is corruption.
+                if canonical_id in migrated_ids and \
+                        identity == pre_identity.get(canonical_id):
                     con.execute("UPDATE attempt_aliases SET identity_json=?"
                                 " WHERE attempt_id=?", (want, alias_id))
                 else:
@@ -3395,6 +3689,51 @@ class ExperimentLedger:
             "SELECT measurement_id, evidence_fingerprint, attempt_id,"
             " measurement_fingerprint FROM measurement_ids")}
         if migrated_any or self._schema_migrated:
+            # Rebuild is bound to evidence, not a laundering step:
+            # stored reservations must already agree with the
+            # pre- or post-migration records (NULL measurement
+            # fingerprint only where that column/schema predates
+            # it). Extra, missing, or repointed reservations for
+            # non-migrated records raise even during migration.
+            if "measurement_ids" not in self._added_tables:
+                def _pre_reserves(r):
+                    if r.decision == "keep":
+                        return True
+                    return _evidence_complete(
+                        r, _policy_for_version(r.policy_version))
+                expected_pre = {}
+                for r in pre_recs:
+                    if not _pre_reserves(r):
+                        continue
+                    for mid, mfp in _measurement_fingerprints(
+                            r.bench_rows).items():
+                        expected_pre.setdefault(
+                            mid, (mfp, r.evidence_fingerprint,
+                                  r.attempt_id))
+                for mid, (mfp, efp, aid) in actual.items():
+                    options = [e for e in (expected_pre.get(mid),
+                                           expected.get(mid)) if e]
+                    if not options:
+                        raise ValueError(
+                            f"measurement_id {mid!r} reservation has "
+                            "no reserving record (relational)")
+                    if not any(
+                            aid == e[2] and
+                            (efp == e[1] or aid in migrated_ids) and
+                            (mfp == e[0] or (
+                                mfp is None and (
+                                    "measurement_fingerprint"
+                                    in self._added_columns
+                                    or aid in migrated_ids)))
+                            for e in options):
+                        raise ValueError(
+                            f"measurement_id {mid!r} reservation "
+                            "contradicts its record (relational)")
+                for mid, e in expected_pre.items():
+                    if mid not in actual:
+                        raise ValueError(
+                            f"measurement_id {mid!r} reservation "
+                            "missing (relational)")
             con.execute("DELETE FROM measurement_ids")
             for mid, (mfp, efp, aid) in expected.items():
                 con.execute(
@@ -3410,7 +3749,7 @@ class ExperimentLedger:
                 f"{sorted(expected)}")
         return recs, aliases
 
-    def append(self, verified) -> VerifiedExperiment:
+    def _append_locked(self, verified) -> VerifiedExperiment:
         if not isinstance(verified, VerifiedExperiment):
             raise ValueError("ledger accepts only VerifiedExperiment "
                              "(draft -> verifier -> ledger)")
@@ -3518,7 +3857,7 @@ class ExperimentLedger:
                 con.rollback(); raise
         return full
 
-    def get(self, attempt_id):
+    def _get_locked(self, attempt_id):
         """Read back one committed record by attempt ID (aliases from
         evidence dedup resolve to the canonical record), bulk-validated
         and recomputed from raw artifacts. None if absent."""
@@ -3538,7 +3877,7 @@ class ExperimentLedger:
             return by_id[aliases[attempt_id]]
         return None
 
-    def records(self) -> list:
+    def _records_locked(self) -> list:
         """Committed records, bulk relationally validated, each
         recomputed from raw artifacts; prior-policy records migrated."""
         with self._connect() as con:
@@ -3551,20 +3890,33 @@ class ExperimentLedger:
         return recs
 
     def __len__(self):
-        return len(self.records())
+        return len(self._records_locked())
 
-    def export_jsonl(self, path) -> int:
+    def _export_jsonl_locked(self, path) -> int:
         dest = Path(path)
         _reject_overwrite(dest, [self.path, Path(str(self.path) + "-wal"),
                                  Path(str(self.path) + "-shm"),
                                  Path(str(self.path) + "-journal")],
                           "export_jsonl")
-        recs = self.records()
+        recs = self._records_locked()
         _atomic_write(dest, "".join(
             json.dumps(r.to_dict(include_raw=True), sort_keys=True,
                        separators=(",", ":"), allow_nan=False) + "\n"
             for r in recs).encode())
         return len(recs)
+
+    def append(self, verified) -> VerifiedExperiment:
+        with _file_lock(Path(str(self.path) + ".ledger.lock")):
+            return self._append_locked(verified)
+    def get(self, attempt_id):
+        with _file_lock(Path(str(self.path) + ".ledger.lock")):
+            return self._get_locked(attempt_id)
+    def records(self) -> list:
+        with _file_lock(Path(str(self.path) + ".ledger.lock")):
+            return self._records_locked()
+    def export_jsonl(self, path) -> int:
+        with _file_lock(Path(str(self.path) + ".ledger.lock")):
+            return self._export_jsonl_locked(path)
 
 
 # ---------------------------------------------------------------- synthetic model
