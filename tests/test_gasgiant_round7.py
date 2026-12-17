@@ -283,6 +283,19 @@ def _downgrade_policy(db, version):
                  d["evidence_fingerprint"]))
     con.execute("UPDATE measurement_ids SET measurement_fingerprint=NULL,"
                 " evidence_fingerprint=?", (d["evidence_fingerprint"],))
+    con.execute("UPDATE learning_events SET evidence_fingerprint=?",
+                (d["evidence_fingerprint"],))
+    for aid, attr_json in con.execute(
+            "SELECT attempt_id, attribution_json "
+            "FROM learning_events").fetchall():
+        if attr_json:
+            attr = json.loads(attr_json)
+            attr["evidence_fingerprint"] = d["evidence_fingerprint"]
+            con.execute(
+                "UPDATE learning_events SET attribution_json=? "
+                "WHERE attempt_id=?",
+                (json.dumps(attr, sort_keys=True,
+                            separators=(",", ":")), aid))
     con.commit(); con.close()
     return d
 
@@ -296,7 +309,7 @@ def test_policy_migration_old_db_replay(tmp_path, version):
     replayed = GasGiantBrain(db)  # must not brick
     assert replayed.area_attempts[KEY] == 1
     rec = ExperimentLedger(db).get("old1")
-    assert rec.policy_version == "gas-giant-verification/14"
+    assert rec.policy_version == "gas-giant-verification/15"
     assert rec.decision == "keep" and rec.measured_gain == pytest.approx(0.2)
     # migrated DB keeps working for new experiments
     assert submit(replayed, C, gain=0.3, attempt_id="new1").decision == "keep"
@@ -322,6 +335,21 @@ def test_policy_migration_downgrades_strict_failure(tmp_path):
                 " evidence_fingerprint=?",
                 (json.dumps(d, sort_keys=True, separators=(",", ":")),
                  d["evidence_fingerprint"]))
+    con.execute("UPDATE measurement_ids SET evidence_fingerprint=?",
+                (d["evidence_fingerprint"],))
+    con.execute("UPDATE learning_events SET evidence_fingerprint=?",
+                (d["evidence_fingerprint"],))
+    for aid, attr_json in con.execute(
+            "SELECT attempt_id, attribution_json "
+            "FROM learning_events").fetchall():
+        if attr_json:
+            attr = json.loads(attr_json)
+            attr["evidence_fingerprint"] = d["evidence_fingerprint"]
+            con.execute(
+                "UPDATE learning_events SET attribution_json=? "
+                "WHERE attempt_id=?",
+                (json.dumps(attr, sort_keys=True,
+                            separators=(",", ":")), aid))
     con.commit(); con.close()
     replayed = GasGiantBrain(db)
     rec = ExperimentLedger(db).get("old1")

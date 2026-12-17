@@ -277,6 +277,20 @@ def _downgrade(db, version, mutate=None):
                  d["evidence_fingerprint"]))
     con.execute("UPDATE measurement_ids SET evidence_fingerprint=?",
                 (d["evidence_fingerprint"],))
+    # genuine era durable state names the era evidence fingerprint
+    con.execute("UPDATE learning_events SET evidence_fingerprint=?",
+                (d["evidence_fingerprint"],))
+    for aid, attr_json in con.execute(
+            "SELECT attempt_id, attribution_json "
+            "FROM learning_events").fetchall():
+        if attr_json:
+            attr = json.loads(attr_json)
+            attr["evidence_fingerprint"] = d["evidence_fingerprint"]
+            con.execute(
+                "UPDATE learning_events SET attribution_json=? "
+                "WHERE attempt_id=?",
+                (json.dumps(attr, sort_keys=True,
+                            separators=(",", ":")), aid))
     con.commit(); con.close()
     return d
 
@@ -290,7 +304,7 @@ def test_round5_migration_preserves_historical_decision(tmp_path):
     _downgrade(db, "gas-giant-verification/5", strip)
     replayed = GasGiantBrain(db)
     rec = ExperimentLedger(db).get("old5")
-    assert rec.policy_version == "gas-giant-verification/14"
+    assert rec.policy_version == "gas-giant-verification/15"
     assert rec.historical_policy_version == "gas-giant-verification/5"
     assert rec.decision == "keep"  # historical decision, not downgraded
     assert rec.measured_gain == pytest.approx(0.2)

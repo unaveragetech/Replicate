@@ -310,7 +310,7 @@ def test_attribution_carries_learning_policy_version(tmp_path):
     attr = json.loads(attr)
     assert attr["learning_policy_version"] == \
         gg.VERIFICATION_POLICY["version"] == \
-        "gas-giant-verification/14"
+        "gas-giant-verification/15"
     assert attr["learning_policy_fingerprint"] == \
         gg.verification_policy_fingerprint()
     assert attr["historical_policy_version"] is None
@@ -372,7 +372,7 @@ def test_legacy_unversioned_attribution_upgrades(tmp_path):
     assert replayed.area_attempts[KEY] == 1.0
     attr, = _sql(db, "SELECT attribution_json FROM learning_events")[0]
     assert json.loads(attr)["learning_policy_version"] == \
-        "gas-giant-verification/14"
+        "gas-giant-verification/15"
 
 def test_round13_db_migrates_to_round14(tmp_path):
     db = tmp_path / "b.db"
@@ -392,10 +392,10 @@ def test_round13_db_migrates_to_round14(tmp_path):
     _sql(db, "PRAGMA user_version = 13")
     replayed = GasGiantBrain(db)
     assert replayed.area_attempts[KEY] == 1.0
-    assert _sql(db, "PRAGMA user_version") == [(14,)]
+    assert _sql(db, "PRAGMA user_version") == [(15,)]
     fps = _sql(db, "SELECT prompt_fingerprint FROM measurement_ids")
     assert fps and all(fp for fp, in fps)
     attr, = _sql(db, "SELECT attribution_json FROM learning_events")[0]
     assert json.loads(attr)["learning_policy_version"] == \
-        "gas-giant-verification/14"
+        "gas-giant-verification/15"
     assert GasGiantBrain(db).area_attempts[KEY] == 1.0

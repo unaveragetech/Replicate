@@ -60,6 +60,51 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 15 — expert round-14 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 14: 638/638 bundled, prior adversarial 272/352, new
+adversarial 4/14, migrations 15/17 -- a round-12 regression.
+Verification policy bumped to `gas-giant-verification/15`
+(v5-v14 retained for migration), schema version 15.
+
+- Round-12 attribution schema migration: era attribution schemas
+  are recognized exactly -- round 12 (neither credited identities
+  nor learning-policy versioning), round 13 (identities), round
+  14 (policy fields) -- bound to ledger/record era and accepted
+  only on exact recomputation under an era schema/policy.
+  Round 14 stripped only policy fields, so genuine round-12
+  attribution bricked migration.
+- Supplement identity persisted: declarations a modern retry
+  supplements against an era canonical record (absent there,
+  present in the retry) are stored durably in
+  `supplement_identities` (schema 15). A second retry-alias
+  carrying contradictory hashes rejects instead of aliasing
+  again as absent-vs-complete; supplement tamper/deletion is
+  relational corruption.
+- Invalid/zero fingerprints are never silently repaired:
+  migration rebuild of measurement reservations requires each
+  stored fingerprint to exactly equal the pre- or post-migration
+  expected value (NULL only where the column/binding genuinely
+  predates it); learning-event and attribution fingerprints
+  must recompute from the evidence under an era formula.
+  Attribution evidence-fingerprint tamper during migration
+  raises -- it is no longer overwritten with the stored value
+  before comparison. NULL attribution in a current-schema DB
+  is corruption, not backfill.
+- Generated token identity: generated/output/completion hash
+  aliases must be well-formed non-zero sha256, agree with each
+  other and with any token list, in parser, workload, plan,
+  bench rows/originals and correctness evidence; the parser
+  canonicalizes one `generated_token_hash` into the workload
+  fingerprint, so different generated sequences never group.
+- Deterministic arm token sequences: every declared generated
+  sequence across workload, plan, and both bench arms must be
+  one sequence; baseline/candidate generating different tokens
+  under the same seed/prompt reverts, never keeps.
+
+31 new round-15 adversarial tests. Full suite: 669 passed.
+
 ## Round 14 — expert round-13 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.

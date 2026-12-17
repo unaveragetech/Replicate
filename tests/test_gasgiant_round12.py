@@ -72,8 +72,11 @@ def _era_db(db, version, *, audit=False, strip_stamps=True):
         _sql(db, "UPDATE measurement_ids SET "
                  "measurement_fingerprint=? WHERE measurement_id=?",
              (mfp, mid))
+    _sql(db, "UPDATE measurement_ids SET prompt_fingerprint=NULL, "
+             "correctness_fingerprint=NULL")
     _sql(db, "DROP TABLE learning_events")
     _sql(db, "DROP TABLE migration_provenance")
+    _sql(db, "DROP TABLE IF EXISTS supplement_identities")
     _sql(db, "PRAGMA user_version = 0")
     return d
 
@@ -82,10 +85,10 @@ def test_durable_schema_version_set_and_stable(tmp_path):
     db = tmp_path / "b.db"
     brain = GasGiantBrain(db)
     submit(brain, C, gain=0.2, attempt_id="v1")
-    assert _sql(db, "PRAGMA user_version") == [(14,)]
-    assert ExperimentLedger.SCHEMA_VERSION == 14
+    assert _sql(db, "PRAGMA user_version") == [(15,)]
+    assert ExperimentLedger.SCHEMA_VERSION == 15
     GasGiantBrain(db)
-    assert _sql(db, "PRAGMA user_version") == [(14,)]
+    assert _sql(db, "PRAGMA user_version") == [(15,)]
 
 def test_schema_migration_atomic_on_corrupt_record(tmp_path):
     db = tmp_path / "b.db"
@@ -116,7 +119,7 @@ def test_schema_migration_backfills_attribution_and_version(tmp_path):
     _era_db(db, "gas-giant-verification/10")
     replayed = GasGiantBrain(db)
     assert replayed.area_attempts[KEY] == 1.0
-    assert _sql(db, "PRAGMA user_version") == [(14,)]
+    assert _sql(db, "PRAGMA user_version") == [(15,)]
     attr, = _sql(db, "SELECT attribution_json FROM learning_events")[0]
     assert json.loads(attr)["attempts"] == 1.0
     assert json.loads(attr)["gain"] == pytest.approx(0.2)
