@@ -1,22 +1,24 @@
 """Round-3 adversarial tests: expert round-2 REVISE findings."""
 import json, struct, zipfile
 import pytest
-from replicate.gasgiant import (CATALOGUE, Candidate, ExperimentLedger,
-    ExperimentRecord, GasGiantBrain, build_bundle, compare_logits_binary,
+from replicate.gasgiant import (CATALOGUE, Candidate, ExperimentDraft,
+    ExperimentLedger, ExperimentRecord, ExperimentState,
+    ExperimentVerifier, GasGiantBrain, build_bundle, compare_logits_binary,
     decide, default_bundle_include, parse_llama_bench,
     synthetic_model_spec, treatment_fingerprint, workload_fingerprint)
+from gasgiant_helpers import draft as _draft, submit as _submit, REF
 from replicate.gguf_tiny import build_gguf_bytes, read_gguf_header, tensor_nbytes
 
 W = {"model": "tiny.gguf", "model_sha256": "a" * 64, "seed": 42,
-     "n_prompt": 128, "n_gen": 64, "n_threads": 4}
+     "n_prompt": 128, "n_gen": 64, "n_threads": 4, "n_vocab": 2}
 T = {"candidate": "build-flags", "flags": ["-O3", "-march=native"]}
-SAMPLES = {"baseline": [100.0, 101.5, 99.5], "candidate": [120.0, 121.0]}
+SAMPLES = {"baseline": [100.0, 100.0], "candidate": [120.0, 120.0]}
 
 def _rec(**kw):
-    base = dict(candidate="build-flags", area="build", decision="keep",
-                measured_gain=0.2, effort=0.15, workload=dict(W),
-                treatment=dict(T), timing_samples=dict(SAMPLES))
-    return ExperimentRecord(**{**base, **kw})
+    kw.setdefault("workload", dict(W)); kw.setdefault("treatment", dict(T))
+    if "gain" not in kw and "samples" not in kw:
+        kw["samples"] = {k: list(v) for k, v in SAMPLES.items()}
+    return ExperimentVerifier().verify(_draft(CATALOGUE[0], **kw))
 
 # ---- canonical ExperimentRecord
 def test_record_fingerprints_separate():
@@ -38,37 +40,32 @@ def test_record_unique_attempt_ids_and_roundtrip():
     assert a.attempt_id != b.attempt_id
     back = ExperimentRecord.from_dict(a.to_dict())
     assert back.attempt_id == a.attempt_id
-    assert back.timing_samples == SAMPLES  # raw, grouped, preserved
+    assert back.to_dict()["timing_samples"] == SAMPLES
     assert back.canonical_json() == a.canonical_json()
 
-@pytest.mark.parametrize("kw", [
-    {"decision": "keep", "measured_gain": None},
-    {"decision": "keep", "measured_gain": 0.0},
-    {"decision": "keep", "measured_gain": -0.1},
-    {"decision": "keep", "measured_gain": 10.5},
-    {"decision": "revert", "measured_gain": -1.0},
-    {"decision": "revert", "measured_gain": float("nan")},
-    {"decision": "maybe"}, {"effort": 1.5}, {"effort": -0.1},
-    {"effort": True}, {"gain_kind": "vibes"}, {"attempt_id": ""},
-    {"candidate": ""}, {"note": 3}, {"ts": -1},
-    {"timing_samples": {"baseline": []}},
-    {"timing_samples": {"baseline": [0.0]}},
-    {"timing_samples": {"baseline": [float("inf")]}},
-    {"timing_samples": {"": [1.0]}}, {"workload": {}},
-    {"logits": {"shape": [2, 2], "dtype": "f32", "nbytes": 999,
-                "reference_nbytes": 999}},
-    {"logits": {"shape": [2, 2], "dtype": "bf16"}},
-    {"logits": {"shape": [0, 2], "dtype": "f32"}},
-    {"logits": {"shape": [2, 2], "dtype": "f32",
-                "argmax_rows": [[0, 0]]}},
-    {"logits": {"shape": [2, 2], "dtype": "f32", "ok": True,
-                "argmax_rows": [[0, 1], [0, 0]]}},
-    {"logits": {"shape": [2, 2], "dtype": "f32",
-                "reference_sha256": "xyz"}},
+@pytest.mark.parametrize("mutate", [
+    lambda d: d.update(decision="keep", measured_gain=None),
+    lambda d: d.update(measured_gain=0.0),
+    lambda d: d.update(measured_gain=-0.1),
+    lambda d: d.update(measured_gain=10.5),
+    lambda d: d.update(decision="maybe"),
+    lambda d: d.update(effort=1.5), lambda d: d.update(effort=True),
+    lambda d: d.update(gain_kind="vibes"),
+    lambda d: d.update(attempt_id=""), lambda d: d.pop("attempt_id"),
+    lambda d: d.update(candidate=""), lambda d: d.update(note=3),
+    lambda d: d.update(ts=-1), lambda d: d.update(state="draft"),
+    lambda d: d.update(timing_samples={"baseline": [], "candidate": [1.0]}),
+    lambda d: d.update(timing_samples={"baseline": [0.0], "candidate": [1.0]}),
+    lambda d: d.update(workload={}),
+    lambda d: d["logits"].update(ok=False),
+    lambda d: d["logits"].update(argmax_rows=[[0, 1]]),
+    lambda d: d["logits"].update(reference_sha256="xyz"),
+    lambda d: d["logits"].update(dtype="bf16"),
 ])
-def test_record_strict_validation(kw):
+def test_record_strict_validation(mutate):
+    d = _rec().to_dict(); mutate(d)
     with pytest.raises(ValueError):
-        _rec(**kw)
+        ExperimentRecord.from_dict(d)
 
 def test_record_declared_fingerprint_mismatch():
     d = _rec().to_dict(); d["workload_fingerprint"] = "0" * 64
@@ -89,8 +86,12 @@ def test_binary_logits_reshape_argmax():
     assert not r["ok"] and r["argmax_rows"] == [[0, 0], [1, 0]]
     ok = compare_logits_binary(ref, ref, shape=[2, 2])
     assert ok["ok"] and ok["nbytes"] == 16 and ok["dtype"] == "f32"
-    rec = _rec(logits=ok)  # metadata feeds the record
-    assert rec.logits["argmax_rows"] == [[0, 0], [1, 1]]
+    d = ExperimentDraft.from_candidate(
+        CATALOGUE[0], attempt_id="bin1", workload=dict(W), treatment=dict(T),
+        reference_logits=ref, candidate_logits=ref, logits_shape=(2, 2),
+        timing_samples=dict(SAMPLES))
+    rec = ExperimentVerifier().verify(d)
+    assert rec.logits["argmax_rows"] == ((0, 0), (1, 1))
 
 @pytest.mark.parametrize("ref,cand,kw", [
     (b"\x00" * 12, _blob([1, 2, 3, 4]), {"shape": [2, 2]}),
@@ -115,18 +116,21 @@ def test_binary_logits_f16_big_endian():
 def test_sqlite_ledger_unique_ids_and_export(tmp_path):
     ledger = ExperimentLedger(tmp_path / "l.db")
     rec = _rec()
-    assert ledger.append(rec) is True
-    assert ledger.append(rec) is False  # exact replay idempotent
-    with pytest.raises(ValueError):     # same id, different record
-        ledger.append(_rec(attempt_id=rec.attempt_id, measured_gain=0.3))
-    with pytest.raises(ValueError):     # invalid never commits
-        ledger.append({"candidate": "x", "area": "build",
-                       "decision": "keep", "measured_gain": None})
+    committed = ledger.append(rec)
+    assert committed.state is ExperimentState.COMMITTED
+    assert ledger.append(rec).attempt_id == rec.attempt_id  # retry idempotent
+    with pytest.raises(ValueError):     # same id, different evidence
+        ledger.append(_rec(attempt_id=rec.attempt_id, gain=0.3))
+    with pytest.raises(ValueError):     # dicts/drafts never commit
+        ledger.append({"candidate": "x", "decision": "keep"})
+    with pytest.raises(ValueError):
+        ledger.append(_draft(CATALOGUE[0]))
     assert len(ledger) == 1
     out = tmp_path / "export.jsonl"
     assert ledger.export_jsonl(out) == 1
     exported = json.loads(out.read_text())
     assert exported["attempt_id"] == rec.attempt_id
+    assert exported["state"] == "committed"
     assert exported["timing_samples"] == SAMPLES
     assert exported["workload_fingerprint"] == rec.workload_fingerprint
 
@@ -134,25 +138,26 @@ def test_brain_sqlite_commit_then_learn(tmp_path):
     path = tmp_path / "brain.db"
     brain = GasGiantBrain(path)
     cand = CATALOGUE[0]
-    rec = brain.record(cand, decision="keep", measured_gain=0.2,
-                       workload=W, treatment=T, timing_samples=SAMPLES)
+    rec = _submit(brain, cand, workload=dict(W), treatment=dict(T),
+                  samples=dict(SAMPLES))
+    assert rec.state is ExperimentState.COMMITTED
     assert brain.area_attempts[("build", "end_to_end_tok_s")] == 1
-    brain2 = GasGiantBrain(path)  # replay from SQLite
+    brain2 = GasGiantBrain(path)  # replay committed verified from SQLite
     assert brain2.area_attempts == brain.area_attempts
     assert brain2.export_jsonl(tmp_path / "e.jsonl") == 1
-    # duplicate attempt id with different content: model must not move
     before = dict(brain.area_attempts)
     with pytest.raises(ValueError):
-        brain.record(cand, decision="keep", measured_gain=0.9,
-                     attempt_id=rec["attempt_id"])
+        _submit(brain, cand, gain=0.9, attempt_id=rec.attempt_id)
     assert brain.area_attempts == before
 
 def test_brain_keep_requires_plausible_gain(tmp_path):
-    brain = GasGiantBrain(tmp_path / "l.jsonl")
+    brain = GasGiantBrain(tmp_path / "l.db")
     for gain in (None, 0.0, -0.2, 10.5, 1e308):
         with pytest.raises(ValueError):
             brain.record(CATALOGUE[0], decision="keep", measured_gain=gain)
     assert brain.area_attempts == {}
+    # zero/negative derived gain verifies as revert, never keep
+    assert _submit(brain, CATALOGUE[0], gain=0.0).decision == "revert"
 
 # ---- decision/effort admissible domain
 @pytest.mark.parametrize("kw", [
@@ -178,7 +183,7 @@ def test_decide_plausible_bounds():
 def _row(**kw):
     return {"model_filename": "t.gguf", "model_sha256": "b" * 64,
             "seed": 42, "n_depth": 128, "use_mmap": True,
-            "flash_attn": False, "reps": 5, "n_prompt": 128, "n_gen": 64,
+            "flash_attn": False, "reps": 3, "n_prompt": 128, "n_gen": 64,
             "n_batch": 512, "n_threads": 4, "avg_ts": 100.0,
             "stddev_ts": 1.0, "samples_ts": [99.0, 100.0, 101.0],
             "build_commit": "abc123", **kw}
@@ -189,15 +194,17 @@ def test_parser_preserves_full_record():
     r = rows[0]
     assert r["model_sha256"] == "b" * 64 and r["seed"] == 42
     assert r["n_depth"] == 128 and r["use_mmap"] is True
-    assert r["flash_attn"] is False and r["reps"] == 5
+    assert r["flash_attn"] is False and r["reps"] == 3
     assert r["samples_ts"] == [99.0, 100.0, 101.0]
     assert r["record"]["build_commit"] == "abc123"  # nothing dropped
     assert r["workload"]["seed"] == 42
     # fingerprint separates seed/mmap/flash/depth/reps/sha
     variants = [_row(seed=43), _row(use_mmap=False), _row(flash_attn=True),
-                _row(n_depth=256), _row(reps=3),
+                _row(n_depth=256), _row(),
                 _row(model_sha256="c" * 64), _row()]
-    assert len(parse_llama_bench(json.dumps(variants))) == 7
+    grouped = parse_llama_bench(json.dumps(variants))
+    assert len(grouped) == 6  # repeated base measurement grouped
+    assert max(r["measurement_count"] for r in grouped) == 2
 
 def test_parser_duplicate_keys_reject():
     assert parse_llama_bench(

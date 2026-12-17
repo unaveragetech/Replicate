@@ -60,6 +60,52 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 4 — expert round-3 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 3: 212/212 bundled, prior adversarial 84/101, new
+adversarial 13/43 — evidence-pipeline round. Asserted outcomes are
+gone; a contradictory keep is now unrepresentable:
+
+- Explicit states: `ExperimentDraft` (evidence only — raw logits +
+  timing samples, NO decision/gain fields) → independent
+  `ExperimentVerifier` derives decision/gain from the evidence
+  (binary logits compare, per-row argmax, workload vocab ==
+  shape[-1], sample means/stddevs, gate) → immutable
+  `VerifiedExperiment` (deep-frozen evidence, fingerprints computed
+  once, validation re-derives the outcome) → SQLite commit
+  (state=committed) → brain learns only verified committed records.
+  Drafts/dicts/asserted decision/gain are rejected at every step;
+  legacy unverified JSONL/SQLite rows never teach.
+- Attempt ID required at draft, preserved through verify/commit/
+  export; retry with a different timestamp is idempotent (identity
+  excludes ts/state) in both SQLite and legacy JSONL. Legacy JSONL
+  append repairs a missing trailing newline in the same write.
+- `export_jsonl` refuses to overwrite its database/input (incl.
+  WAL/journal and symlinks/hardlinks), writes atomically.
+- Keep requires ok logits evidence, matching argmax rows, hashes,
+  and workload vocab == logits shape[-1]; record validation
+  re-derives decision, gain, reason and sample stats.
+- Gate: zero gain never keeps (even at min_gain=0); recursive/deep
+  workload descriptors fail closed, never RecursionError.
+- Legacy logits harness: flat loader removed — shape is required
+  (JSON declared/nested or raw with explicit shape); evaluation runs
+  draft → verifier, no asserted tok/s.
+- Parser: repeated measurements of one workload are grouped
+  (samples concatenated, reps summed, tok/s re-derived);
+  contradictory avg/stddev/reps vs samples, reps/n_reps,
+  model_sha/model_sha256 and use_mmap/mmap aliases reject the row;
+  non-finite values in unknown fields poison their row.
+- GGUF: quantized tensors require first-dim (row) block alignment,
+  empty arrays of unknown element type reject, signed-encoded
+  general.alignment rejects (u32 only).
+- Bundle: missing sources raise (default include never silently
+  omits), output overwriting an input or landing inside an included
+  source directory rejects, input untouched.
+
+42 new round-4 tests; prior tests updated to the evidence pipeline.
+Full suite: 249 passed.
+
 ## Round 3 — expert round-2 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.

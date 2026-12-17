@@ -1,4 +1,4 @@
-import json, math, random, zipfile
+import json, math, random, struct, zipfile
 import pytest
 from replicate.gasgiant import (CATALOGUE, REJECTED, GasGiantBrain,
     build_bundle, compare_logits, decide, default_bundle_include,
@@ -6,6 +6,7 @@ from replicate.gasgiant import (CATALOGUE, REJECTED, GasGiantBrain,
 from replicate import gg_kernels as K
 from replicate.gguf_tiny import build_gguf_bytes, read_gguf_header, write_tiny_gguf
 from replicate.logits_harness import evaluate, load_logits
+from gasgiant_helpers import submit, W as HW, REF
 
 NAN, INF = float("nan"), float("inf")
 
@@ -71,14 +72,15 @@ def test_decide_workload_and_noise():
 def test_brain_attempts_and_gain_kinds(tmp_path):
     brain = GasGiantBrain(tmp_path / "l.jsonl")
     c = CATALOGUE[0]
-    brain.record(c, decision="revert", measured_gain=-0.1)
-    brain.record(c, decision="keep", measured_gain=0.2)
+    submit(brain, c, gain=-0.1)
+    submit(brain, c, gain=0.2)
     assert brain.area_attempts[(c.area, c.gain_kind)] == 2
     assert brain.fail_rate(c.area) == 0.5
     # tooling gain must not pollute tok/s posterior
     tooling = [x for x in CATALOGUE if x.gain_kind == "tooling_wall_time"][0]
-    brain.record(tooling, decision="keep", measured_gain=5.0)
+    submit(brain, tooling, gain=5.0)
     assert (tooling.area, "end_to_end_tok_s") not in brain.area_gain
+    # asserted outcomes are not accepted at all (round 4)
     with pytest.raises(ValueError):
         brain.record(c, decision="keep", measured_gain=NAN)
     with pytest.raises(ValueError):
@@ -93,8 +95,9 @@ def test_brain_corrupt_ledger(tmp_path):
         ' "measured_gain": NaN}', good, good,  # duplicate counted once
         '{"area": null, "decision": "keep"}', ""]))
     brain = GasGiantBrain(path)
-    assert brain.area_attempts == {("build", "end_to_end_tok_s"): 1}
-    assert brain.fail_rate("build") == 1.0
+    # legacy unverified JSONL never teaches (round 4)
+    assert brain.area_attempts == {}
+    assert brain.fail_rate("build") == 0.0
     assert 0.0 <= brain.fail_rate("nope") <= 1.0
 
 def test_catalogue_expert_order_and_rejected():
@@ -112,13 +115,14 @@ def test_parse_llama_bench_robust():
         {"model_filename": "t.gguf", "n_prompt": 128, "n_gen": 0,
          "avg_ts": 100.0, "stddev_ts": 1.0},
         {"model_filename": "t.gguf", "n_prompt": 128, "n_gen": 0,
-         "avg_ts": 999.0},  # duplicate dropped
+         "avg_ts": 999.0},  # repeated measurement: grouped, not dropped
         {"avg_ts": None, "n_prompt": 1}, {"avg_ts": "fast", "n_prompt": 1},
         {"n_prompt": 1}, None, 42,
         {"model_filename": "t.gguf", "n_prompt": 0, "n_gen": 64,
          "avg_ts": 50.0, "stddev_ts": None}])
     rows = parse_llama_bench(text)
-    assert [r["tok_s"] for r in rows] == [100.0, 50.0]
+    assert [r["tok_s"] for r in rows] == [549.5, 50.0]
+    assert rows[0]["measurement_count"] == 2
     assert parse_llama_bench('[{"avg_ts": NaN, "n_prompt": 1}]') == []
     assert parse_llama_bench('[{"avg_ts": Infinity, "n_prompt": 1}]') == []
     assert parse_llama_bench(None) == [] and parse_llama_bench("") == []
@@ -198,15 +202,25 @@ def test_tiny_gguf_roundtrip(tmp_path):
         build_gguf_bytes({**spec, "n_embd": 250})
 
 def test_logits_harness(tmp_path):
-    w = {"model": "tiny.gguf", "n_prompt": 128, "n_gen": 64, "seed": 1337}
-    ok = evaluate(baseline_logits=[1.0, 2.0], candidate_logits=[1.0, 2.0],
-                  baseline_tok_s=100, candidate_tok_s=110, workload=w)
-    assert ok["decision"] == "keep"
-    bad = evaluate(baseline_logits=[1.0, NAN], candidate_logits=[1.0, 2.0],
-                   baseline_tok_s=100, candidate_tok_s=200, workload=w)
+    base = dict(candidate="build-flags", area="build", attempt_id="h1",
+                workload=dict(HW), treatment={"candidate": "build-flags"},
+                reference_logits=REF, candidate_logits=REF,
+                logits_shape=(1, 2),
+                timing_samples={"baseline": [100.0], "candidate": [110.0]})
+    ok = evaluate(**base)
+    assert ok["decision"] == "keep" and ok["state"] == "verified"
+    bad = evaluate(**{**base, "attempt_id": "h2",
+                      "candidate_logits": struct.pack("<2f", 1.0, 0.0),
+                      "timing_samples": {"baseline": [100.0],
+                                         "candidate": [200.0]}})
     assert bad["decision"] == "revert"
-    assert evaluate(baseline_logits=[1.0], candidate_logits=[1.0],
-                    baseline_tok_s=100, candidate_tok_s=200,
-                    workload={})["decision"] == "revert"
+    # flat loader bypass removed: shape is required
     p = tmp_path / "logits.json"; p.write_text('{"logits": [1.5, 2.5]}')
-    assert load_logits(p) == [1.5, 2.5]
+    with pytest.raises(ValueError):
+        load_logits(p)
+    p.write_text('{"shape": [1, 2], "logits": [1.5, 2.5]}')
+    assert load_logits(p) == [[1.5, 2.5]]
+    raw = tmp_path / "logits.f32"; raw.write_bytes(struct.pack("<4f", 1, 2, 3, 4))
+    with pytest.raises(ValueError):
+        load_logits(raw)
+    assert load_logits(raw, shape=(2, 2)) == [[1.0, 2.0], [3.0, 4.0]]

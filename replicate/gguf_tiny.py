@@ -157,15 +157,25 @@ _TENSOR_TYPES = {
 }
 
 def tensor_nbytes(ttype, dims) -> int:
-    """Byte size of a tensor of ggml type `ttype`; unknown types and
-    element counts not divisible by the block size raise ValueError."""
-    if ttype not in _TENSOR_TYPES:
+    """Byte size of a tensor of ggml type `ttype`.
+
+    Quantized types are row-blocked: the FIRST dimension (ggml ne[0],
+    innermost) must be divisible by the block size — a total element
+    count that happens to divide is not enough ([16, 2] Q8_0 is
+    invalid even though 32 elements make one block). Unknown types,
+    empty/zero/bool dims raise ValueError."""
+    if type(ttype) is not int or ttype not in _TENSOR_TYPES:
         raise ValueError(f"unknown GGUF tensor type {ttype}")
+    if not isinstance(dims, (list, tuple)) or not dims or len(dims) > 4:
+        raise ValueError(f"tensor dims invalid: {dims!r}")
+    if any(type(d) is not int or d <= 0 or d > 2**40 for d in dims):
+        raise ValueError(f"tensor dims invalid: {dims!r}")
     name, block_elems, block_bytes = _TENSOR_TYPES[ttype]
+    if dims[0] % block_elems:
+        raise ValueError(f"tensor first dim {dims[0]} not divisible by "
+                         f"{name} block size {block_elems} "
+                         "(quantized rows are block-aligned)")
     n = math.prod(dims)
-    if n % block_elems:
-        raise ValueError(f"tensor element count {n} not divisible by "
-                         f"{name} block size {block_elems}")
     return (n // block_elems) * block_bytes
 
 def read_gguf_header(path) -> dict:
@@ -224,6 +234,9 @@ def read_gguf_header(path) -> dict:
                 raise ValueError("absurd GGUF array count")
             if elem == _ARR:
                 raise ValueError("nested GGUF metadata arrays unsupported")
+            if elem not in _META_FMT and elem != _STR:
+                # unknown element type is invalid even when count == 0
+                raise ValueError(f"unknown GGUF metadata type {elem}")
             return [read_value(elem, depth + 1) for _ in range(count)]
         if t in _META_FMT:
             fmt = _META_FMT[t]
@@ -234,16 +247,23 @@ def read_gguf_header(path) -> dict:
                 raise ValueError(f"invalid GGUF bool byte {v}")
             return bool(v) if t == 7 else v
         raise ValueError(f"unknown GGUF metadata type {t}")
-    keys, metadata = [], {}
+    keys, metadata, metadata_types = [], {}, {}
     for _ in range(n_kv):
         key = read_str()
         if not key:
             raise ValueError("empty GGUF metadata key")
         if key in metadata:
             raise ValueError(f"duplicate GGUF metadata key {key!r}")
-        metadata[key] = read_value(read_u32("metadata type"))
+        mtype = read_u32("metadata type")
+        metadata_types[key] = mtype
+        metadata[key] = read_value(mtype)
         keys.append(key)
     alignment = metadata.get("general.alignment", _ALIGNMENT)
+    # alignment is a u32 in the spec: a signed (i32/i64) or bool/float
+    # encoding is invalid even if the numeric value looks plausible
+    if "general.alignment" in metadata and metadata_types["general.alignment"] != _U32:
+        raise ValueError("invalid GGUF alignment: general.alignment must "
+                         "be u32, not a signed/other metadata type")
     if (type(alignment) is not int or alignment < 8
             or alignment > 4096 or alignment & (alignment - 1)):
         raise ValueError(f"invalid GGUF alignment {alignment!r}: "

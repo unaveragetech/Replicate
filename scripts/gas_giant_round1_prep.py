@@ -1,15 +1,19 @@
-"""Round-1 prep entry points (ready, not run inside the fork).
+"""Gas Giant prep entry points (ready, not run inside the fork).
 
   python scripts/gas_giant_round1_prep.py tiny-model out.gguf
-  python scripts/gas_giant_round1_prep.py gate base.json cand.json \
-      --baseline-tok-s 100 --candidate-tok-s 110 \
-      --workload '{"model":"tiny.gguf","n_prompt":128,"n_gen":64,"threads":4,"seed":1337}'
+  python scripts/gas_giant_round1_prep.py gate base.f32 cand.f32 \
+      --shape 1,1024 --attempt-id try-1 \
+      --baseline-samples '[100,101]' --candidate-samples '[120,121]' \
+      --workload '{"model":"tiny.gguf","n_vocab":1024,"seed":1337}' \
+      --treatment '{"candidate":"build-flags"}'
+Decision/gain are derived by the verifier from evidence; there is no
+asserted tok/s or correctness flag to pass in.
 """
 import argparse, json, sys
 sys.path.insert(0, ".")
 from replicate.gasgiant import synthetic_model_spec
 from replicate.gguf_tiny import write_tiny_gguf, read_gguf_header
-from replicate.logits_harness import load_logits, evaluate
+from replicate.logits_harness import evaluate, load_logits_binary
 
 def main(argv=None):
     p = argparse.ArgumentParser()
@@ -17,21 +21,30 @@ def main(argv=None):
     t = sub.add_parser("tiny-model"); t.add_argument("out")
     g = sub.add_parser("gate")
     g.add_argument("baseline_logits"); g.add_argument("candidate_logits")
-    g.add_argument("--baseline-tok-s", type=float, required=True)
-    g.add_argument("--candidate-tok-s", type=float, required=True)
+    g.add_argument("--shape", required=True, help="rows,vocab e.g. 1,1024")
+    g.add_argument("--attempt-id", required=True)
+    g.add_argument("--candidate", default="build-flags")
+    g.add_argument("--area", default="build")
+    g.add_argument("--baseline-samples", required=True, help="JSON list tok/s")
+    g.add_argument("--candidate-samples", required=True, help="JSON list tok/s")
     g.add_argument("--workload", required=True, help="JSON workload descriptor")
+    g.add_argument("--treatment", required=True, help="JSON treatment descriptor")
     g.add_argument("--noise-margin", type=float, default=0.0)
     a = p.parse_args(argv)
     if a.cmd == "tiny-model":
         info = write_tiny_gguf(a.out, synthetic_model_spec())
         print(json.dumps({**info, "header": read_gguf_header(a.out)}, indent=1))
         return 0
-    result = evaluate(baseline_logits=load_logits(a.baseline_logits),
-                      candidate_logits=load_logits(a.candidate_logits),
-                      baseline_tok_s=a.baseline_tok_s,
-                      candidate_tok_s=a.candidate_tok_s,
-                      workload=json.loads(a.workload),
-                      noise_margin=a.noise_margin)
+    shape = tuple(int(x) for x in a.shape.split(","))
+    result = evaluate(
+        candidate=a.candidate, area=a.area, attempt_id=a.attempt_id,
+        workload=json.loads(a.workload), treatment=json.loads(a.treatment),
+        reference_logits=load_logits_binary(a.baseline_logits, shape),
+        candidate_logits=load_logits_binary(a.candidate_logits, shape),
+        logits_shape=shape,
+        timing_samples={"baseline": json.loads(a.baseline_samples),
+                        "candidate": json.loads(a.candidate_samples)},
+        noise_margin=a.noise_margin)
     print(json.dumps(result, indent=1))
     return 0 if result["decision"] == "keep" else 1
 

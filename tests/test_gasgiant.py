@@ -3,6 +3,7 @@ from replicate.gasgiant import (CATALOGUE, GasGiantBrain, build_bundle,
                                compare_logits, decide, parse_llama_bench,
                                synthetic_model_spec)
 from replicate import gg_kernels as K
+from gasgiant_helpers import submit
 
 def test_catalogue_ranked_and_learns(tmp_path):
     brain = GasGiantBrain(tmp_path / "ledger.jsonl")
@@ -10,7 +11,7 @@ def test_catalogue_ranked_and_learns(tmp_path):
     assert len(ranked) == len(CATALOGUE)
     assert ranked[0][0] >= ranked[-1][0]
     top = ranked[0][1]
-    brain.record(top, decision="revert", measured_gain=-0.2, note="test")
+    submit(brain, top, gain=-0.2, note="test")
     brain2 = GasGiantBrain(tmp_path / "ledger.jsonl")  # replay
     assert brain2.area_fail[(top.area, top.gain_kind)] == 1
 

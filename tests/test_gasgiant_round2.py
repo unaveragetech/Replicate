@@ -6,6 +6,7 @@ from replicate.gasgiant import (CATALOGUE, Candidate, GasGiantBrain,
     synthetic_model_spec)
 from replicate import gg_kernels as K
 from replicate.gguf_tiny import build_gguf_bytes, read_gguf_header
+from gasgiant_helpers import submit
 
 NAN, INF, HUGE = float("nan"), float("inf"), 10**400
 W = {"model": "tiny.gguf", "n_prompt": 128, "n_gen": 64, "n_batch": 512,
@@ -103,12 +104,10 @@ def test_negative_posterior_failure_penalty_monotonic(tmp_path):
     for fails in range(4):
         brain = GasGiantBrain(tmp_path / f"l{fails}.jsonl")
         for i in range(fails):
-            brain.record(_cand(-0.5), decision="revert",
-                         measured_gain=-0.5, note=str(i))
+            submit(brain, _cand(-0.5), gain=-0.5, note=str(i))
         # keep now requires a positive measured gain (round 3 shared
         # admissible domain); small positive keep, posterior stays low
-        brain.record(_cand(-0.5), decision="keep", measured_gain=0.01,
-                     note="keep")
+        submit(brain, _cand(-0.5), gain=0.01, note="keep")
         scores.append(brain.score(_cand(-0.5)))
     assert scores == sorted(scores, reverse=True)
     assert len(set(scores)) == len(scores)  # strictly decreasing
@@ -121,7 +120,8 @@ def test_ledger_canonical_dedup_and_atomic_notes(tmp_path):
     path.write_text(json.dumps(rec) + "\n" + json.dumps(shuffled) + "\n"
                     + json.dumps({**rec, "measured_gain": -0.100000}) + "\n")
     brain = GasGiantBrain(path)
-    assert brain.area_attempts == {("build", "end_to_end_tok_s"): 1}
+    # legacy unverified lines never teach (round 4)
+    assert brain.area_attempts == {}
     with pytest.raises(ValueError):
         brain.record(CATALOGUE[0], decision="keep", note=123)
     with pytest.raises(ValueError):
@@ -133,7 +133,7 @@ def test_cross_metric_isolation(tmp_path):
     brain = GasGiantBrain(tmp_path / "l.jsonl")
     tooling = Candidate("t", "build", "t", "m", 0.05, 0.1, 0.5, "v",
                         gain_kind="tooling_wall_time")
-    brain.record(tooling, decision="revert", measured_gain=-0.9)
+    submit(brain, tooling, gain=-0.9)
     assert brain.fail_rate("build", "end_to_end_tok_s") == 0.0
     assert brain.fail_rate("build", "tooling_wall_time") == 1.0
     assert brain.score(_cand(0.05)) == GasGiantBrain(

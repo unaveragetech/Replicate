@@ -1,44 +1,128 @@
-"""Logits correctness + gate harness, ready for the fork (not run in it).
+"""Logits correctness harness feeding the verified experiment pipeline.
 
-Loads baseline/candidate logits (JSON list or raw little-endian f32),
-compares them with the strict comparator, and feeds the result plus
-measured tok/s on an identical workload into the keep/revert gate.
+No flat-loader bypass: logits always carry an explicit shape, so
+per-row argmax and vocab checks mean something. Raw binary files
+require a declared shape; JSON must declare shape (or be nested rows
+whose shape is unambiguous). Evaluation goes through
+ExperimentDraft -> ExperimentVerifier: decision/gain are derived from
+logits + timing samples, never asserted tok/s.
 """
 from __future__ import annotations
-import json, struct
+import json, math, struct
 from pathlib import Path
-from .gasgiant import compare_logits, decide
+from .gasgiant import ExperimentDraft, ExperimentVerifier
 
-def load_logits(path) -> list:
+_DTYPES = {"f16": ("e", 2), "f32": ("f", 4), "f64": ("d", 8)}
+
+def _check_shape(shape):
+    if (not isinstance(shape, (list, tuple)) or not shape
+            or any(type(d) is not int or d <= 0 for d in shape)):
+        raise ValueError(f"logits shape required/invalid: {shape!r}")
+    return tuple(shape)
+
+def _reshape(flat, shape):
+    if len(flat) != math.prod(shape):
+        raise ValueError(f"logits count {len(flat)} != shape {shape}")
+    if len(shape) == 1:
+        return list(flat)
+    step = math.prod(shape[1:])
+    return [_reshape(flat[i * step:(i + 1) * step], shape[1:])
+            for i in range(shape[0])]
+
+def _flatten_nested(v):
+    if isinstance(v, list):
+        if not v:
+            raise ValueError("empty logits")
+        parts = [_flatten_nested(x) for x in v]
+        shapes = {sh for _, sh in parts}
+        if len(shapes) != 1:
+            raise ValueError("ragged logits")
+        flat = [x for f, _ in parts for x in f]
+        return flat, (len(v),) + parts[0][1]
+    if not isinstance(v, (int, float)) or isinstance(v, bool) \
+            or not math.isfinite(float(v)):
+        raise ValueError(f"logit not finite number: {v!r}")
+    return [float(v)], ()
+
+def load_logits(path, shape=None, dtype="f32", byte_order="little") -> list:
+    """Load logits as nested rows with an explicit shape.
+
+    JSON: {"shape": [rows, vocab], "logits": [flat...]} or nested
+    rows. A flat JSON list without shape is rejected — flattening
+    destroys row/vocab structure. Raw binary requires shape."""
     p = Path(path)
     if p.suffix == ".json":
         data = json.loads(p.read_text())
         if isinstance(data, dict):
-            data = data.get("logits")
-        if not isinstance(data, list):
-            raise ValueError("logits JSON must be a list or {'logits': [...]}")
-        return data
+            declared = data.get("shape", shape)
+            values = data.get("logits")
+            if values is None:
+                raise ValueError("logits JSON dict must carry 'logits'")
+            if isinstance(values, list) and values \
+                    and isinstance(values[0], list):
+                flat, inferred = _flatten_nested(values)
+                if declared is not None and _check_shape(declared) != inferred:
+                    raise ValueError(f"declared shape {declared} != nested {inferred}")
+                return _reshape(flat, inferred)
+            if declared is None:
+                raise ValueError("flat logits JSON must declare shape; "
+                                 "flat loading is not accepted")
+            flat, _ = _flatten_nested(values)
+            return _reshape(flat, _check_shape(declared))
+        if isinstance(data, list) and data and isinstance(data[0], list):
+            flat, inferred = _flatten_nested(data)
+            if shape is not None and _check_shape(shape) != inferred:
+                raise ValueError(f"declared shape {shape} != nested {inferred}")
+            return _reshape(flat, inferred)
+        raise ValueError("flat logits JSON must declare shape; "
+                         "flat loading is not accepted")
+    if shape is None:
+        raise ValueError("raw logits require an explicit shape; "
+                         "flat loading is not accepted")
+    shape = _check_shape(shape)
+    if dtype not in _DTYPES:
+        raise ValueError(f"dtype {dtype!r} not in {sorted(_DTYPES)}")
+    if byte_order not in ("little", "big"):
+        raise ValueError(f"byte_order {byte_order!r} invalid")
     raw = p.read_bytes()
-    if len(raw) % 4:
-        raise ValueError("raw logits file size is not a multiple of 4 (f32)")
-    return list(struct.unpack(f"<{len(raw)//4}f", raw))
+    fmt, size = _DTYPES[dtype]
+    count = math.prod(shape)
+    if len(raw) != count * size:
+        raise ValueError(f"raw logits {len(raw)} bytes != shape {shape} "
+                         f"{dtype} ({count * size} bytes)")
+    prefix = "<" if byte_order == "little" else ">"
+    flat = list(struct.unpack(f"{prefix}{count}{fmt}", raw))
+    if any(not math.isfinite(v) for v in flat):
+        raise ValueError("non-finite logit in raw payload")
+    return _reshape(flat, shape)
 
-def evaluate(*, baseline_logits, candidate_logits, baseline_tok_s,
-             candidate_tok_s, workload, atol=1e-4, rtol=1e-3,
-             min_gain=0.01, noise_margin=0.0,
-             baseline_stddev=None, candidate_stddev=None) -> dict:
-    """workload: one dict describing the identical run both sides used
-    (model, prompt, n_prompt, n_gen, threads, seed...). Required —
-    tok/s without an identical workload is not evidence."""
-    if not isinstance(workload, dict) or not workload:
-        return {"decision": "revert", "reason": "workload descriptor required",
-                "measured_gain": None, "logits": None}
-    cmp_ = compare_logits(baseline_logits, candidate_logits,
-                          atol=atol, rtol=rtol, require_argmax=True)
-    gate = decide(correctness_ok=cmp_["ok"], baseline_tok_s=baseline_tok_s,
-                  candidate_tok_s=candidate_tok_s, min_gain=min_gain,
-                  noise_margin=noise_margin,
-                  baseline_workload=workload, candidate_workload=workload,
-                  baseline_stddev=baseline_stddev,
-                  candidate_stddev=candidate_stddev)
-    return {**gate, "logits": cmp_, "workload": workload}
+def load_logits_binary(path, shape, dtype="f32", byte_order="little") -> bytes:
+    """Load raw logits bytes after exact shape/size validation."""
+    shape = _check_shape(shape)
+    if dtype not in _DTYPES:
+        raise ValueError(f"dtype {dtype!r} not in {sorted(_DTYPES)}")
+    raw = Path(path).read_bytes()
+    expected = math.prod(shape) * _DTYPES[dtype][1]
+    if len(raw) != expected:
+        raise ValueError(f"raw logits {len(raw)} bytes != shape {shape} "
+                         f"{dtype} ({expected} bytes)")
+    return raw
+
+def evaluate(*, candidate, area, attempt_id, workload, treatment,
+             reference_logits: bytes, candidate_logits: bytes,
+             logits_shape, timing_samples, effort=None,
+             gain_kind="end_to_end_tok_s", note="",
+             logits_dtype="f32", byte_order="little",
+             atol=1e-4, rtol=1e-3, min_gain=0.01, noise_margin=0.0) -> dict:
+    """Verify one experiment from evidence. Returns the verified
+    record dict (state 'verified'); commit via ExperimentLedger /
+    GasGiantBrain.submit before anything learns from it."""
+    draft = ExperimentDraft(
+        candidate=candidate, area=area, attempt_id=attempt_id,
+        workload=workload, treatment=treatment,
+        reference_logits=reference_logits,
+        candidate_logits=candidate_logits, logits_shape=tuple(logits_shape),
+        timing_samples=timing_samples, effort=effort, gain_kind=gain_kind,
+        note=note, logits_dtype=logits_dtype, byte_order=byte_order,
+        atol=atol, rtol=rtol, min_gain=min_gain, noise_margin=noise_margin)
+    return ExperimentVerifier().verify(draft).to_dict()
