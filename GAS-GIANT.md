@@ -60,6 +60,48 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 11 — expert round-10 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 10: 506/506 bundled, prior adversarial 220/293, new
+adversarial 5/13, round-9 harness 12/17. Verification policy bumped
+to `gas-giant-verification/11` (v5/v6/v7/v8/v9/v10 retained for
+migration).
+
+- Transactional learning events: every committed record carries a
+  durable `learning_events` row written in the same DB transaction;
+  brains consume events by cursor, advancing only after each event
+  applies, and any sync/submit failure restores the exact pre-state
+  (no partial learning). Missing/forged/reordered events are
+  relational corruption.
+- Unified lock: brain and ledger share one reentrant cross-process
+  lock per DB, so a direct ledger commit can never slip between a
+  brain sync and its signature update.
+- Migrated identical-evidence alias is valid: alias identity is the
+  canonical identity (historical annotations included), core-evidence
+  retry/alias is idempotent, and identical evidence becoming
+  identical through migration converts to a durable alias.
+- `samples_ns` fresh credit: fresh-execution performance derives
+  from samples_ns (and measurement identity normalizes across
+  samples_ts/samples_ns representations).
+- Noise-rejected learning stats: a positive gain rejected as noise
+  (below threshold + measured stddev margin) counts as a failure.
+- Historical provenance: historical annotations require a durable
+  `migration_provenance` row written by the migration transaction
+  itself; forged annotations (even with forged reservations/events)
+  earn nothing. Historical alias penalty applies once.
+- Execution-evidence binding: declared treatment/flags must be
+  observed in bench originals, prompt identity must agree across
+  workload/plan/bench summary/originals (parser groups by it), and
+  correctness logits are stamped with model/seed/prompt/build
+  identity that must match the performance evidence.
+- Migration round-5 success / round-6 audit: evidence requirements
+  are era-gated (measurement IDs, originals, build identity, plan
+  enforcement, controlled fields), so genuine round-5 keeps and
+  round-6 audit penalties migrate under their own policies.
+
+536 tests pass (506 prior + 30 new round-11 adversarial tests).
+
 ## Round 10 — expert round-9 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.

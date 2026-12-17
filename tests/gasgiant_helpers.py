@@ -13,7 +13,8 @@ BASE_COMMIT, CAND_COMMIT = "base0001", "cand0002"
 def bench_row(workload, samples, measurement_id=None, build_commit=BASE_COMMIT, executable_sha256="c"*64):
     rw = {k: workload[k] for k in
           ("model_sha256", "seed", "n_prompt", "n_gen", "n_threads",
-           "n_depth", "use_mmap", "flash_attn")
+           "n_depth", "use_mmap", "flash_attn", "prompt_sha256",
+           "prompt_id")
           if k in workload}
     rw["model_filename"] = workload.get("model", "tiny.gguf")
     mean = sum(samples) / len(samples)
@@ -60,6 +61,15 @@ def draft(candidate, *, gain=0.2, correct=True, attempt_id=None,
         treatment = treatment_for(candidate)
     if "bench_rows" not in kw:
         kw["bench_rows"] = bench_rows(workload, samples)
+        _flags = treatment.get("candidate_flags", treatment.get("flags"))
+        if _flags is not None:
+            _row = kw["bench_rows"]["candidate"]
+            _row["treatment"] = {**_row["treatment"], "flags": _flags}
+            _row["treatment_fingerprint"] = treatment_fingerprint(
+                _row["treatment"])
+            for _rec in _row["records"]:
+                _rec["flags"] = _flags
+            _row["record"] = _row["records"][0]
     if "plan" not in kw:
         kw["plan"] = ExperimentPlan(
             workload=workload,
