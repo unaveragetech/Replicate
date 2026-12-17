@@ -134,8 +134,9 @@ def test_cross_metric_isolation(tmp_path):
     tooling = Candidate("t", "build", "t", "m", 0.05, 0.1, 0.5, "v",
                         gain_kind="tooling_wall_time")
     submit(brain, tooling, gain=-0.9)
+    # round 7: unknown candidate has no ranking effect at all
     assert brain.fail_rate("build", "end_to_end_tok_s") == 0.0
-    assert brain.fail_rate("build", "tooling_wall_time") == 1.0
+    assert brain.fail_rate("build", "tooling_wall_time") == 0.0
     assert brain.score(_cand(0.05)) == GasGiantBrain(
         tmp_path / "empty.jsonl").score(_cand(0.05))
 

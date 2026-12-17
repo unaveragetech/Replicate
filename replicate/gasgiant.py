@@ -41,7 +41,7 @@ DECISIONS = ("keep", "revert")
 # Immutable (MappingProxyType): mutating the policy in-process to
 # loosen tolerances is impossible; assignment raises TypeError.
 VERIFICATION_POLICY = MappingProxyType({
-    "version": "gas-giant-verification/6",
+    "version": "gas-giant-verification/7",
     "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
     "min_gain": 0.01, "noise_margin": 0.0,
     "min_samples_per_arm": 3,
@@ -49,9 +49,45 @@ VERIFICATION_POLICY = MappingProxyType({
     "require_measurement_ids": True,
     "require_treatment_build_identity": True,
     "require_original_bench_artifacts": True,
+    "strict_all_original_records": True,
+    "per_execution_measurement_identity": True,
+    "plan_treatment_values_enforced": True,
+    "rejected_experiments_reserve_measurements": False,
 })
-def verification_policy_fingerprint() -> str:
-    canon = json.dumps(_canonical(VERIFICATION_POLICY), sort_keys=True,
+# Prior fixed policies, retained ONLY so an old ledger can be validated
+# under the rules it was written with and then migrated (re-derived
+# under the current policy) on replay. New drafts always use current.
+_PRIOR_POLICIES = {
+    "gas-giant-verification/5": MappingProxyType({
+        "version": "gas-giant-verification/5",
+        "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
+        "min_gain": 0.01, "noise_margin": 0.0,
+        "min_samples_per_arm": 3,
+        "require_bench_rows": True, "require_model_sha256": True,
+    }),
+    "gas-giant-verification/6": MappingProxyType({
+        "version": "gas-giant-verification/6",
+        "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
+        "min_gain": 0.01, "noise_margin": 0.0,
+        "min_samples_per_arm": 3,
+        "require_bench_rows": True, "require_model_sha256": True,
+        "require_measurement_ids": True,
+        "require_treatment_build_identity": True,
+        "require_original_bench_artifacts": True,
+    }),
+}
+def _policy_for_version(version):
+    if version == VERIFICATION_POLICY["version"]:
+        return VERIFICATION_POLICY
+    policy = _PRIOR_POLICIES.get(version)
+    if policy is None:
+        raise ValueError(f"unknown verification policy {version!r}")
+    return policy
+def _policy_is_current(policy):
+    return policy["version"] == VERIFICATION_POLICY["version"]
+def verification_policy_fingerprint(policy=None) -> str:
+    policy = VERIFICATION_POLICY if policy is None else policy
+    canon = json.dumps(_canonical(policy), sort_keys=True,
                        separators=(",", ":"))
     return hashlib.sha256(canon.encode()).hexdigest()
 
@@ -345,7 +381,7 @@ class GasGiantBrain:
         self.area_attempts = {}
         self._attempts = {}  # attempt_id -> identity_json (ts/state-free)
         self._evidence_seen = set()       # evidence fingerprints learned
-        self._measurement_seen = {}       # measurement_id -> evidence fp
+        self._measurement_seen = {}       # measurement_id -> measurement fp
         self._replay()
 
     def _ledger(self):
@@ -372,23 +408,40 @@ class GasGiantBrain:
                 return False  # retry (any ts) counts once
             raise ValueError(f"attempt_id {rec.attempt_id!r} already "
                              "committed with different evidence")
-        # global measurement identity: identical evidence under a new
-        # attempt ID learns once; a measurement ID reused for
-        # different evidence is corrupt and rejected
-        mids = [m for arm in ("baseline", "candidate")
-                for m in _measurement_ids_of(
-                    _thaw(rec.bench_rows).get(arm)
-                    if isinstance(rec.bench_rows, (dict, MappingProxyType))
-                    else {})]
+        # Normalized measurement identity is separate from experiment
+        # identity: a measurement (one original bench execution) may
+        # be reused across experiments -- baseline reuse comparing
+        # several candidates is legitimate -- iff the normalized ID
+        # still names the identical original record. The same ID
+        # naming a different record is corrupt. REJECTED experiments
+        # (decision revert) reserve nothing: their measurement IDs
+        # remain free for a later accepted experiment.
+        measurements = _measurement_fingerprints(rec.bench_rows)
         if rec.evidence_fingerprint in self._evidence_seen:
+            self._attempts[rec.attempt_id] = identity
             return False
-        for m in mids:
-            seen_fp = self._measurement_seen.get(m)
-            if seen_fp is not None and seen_fp != rec.evidence_fingerprint:
-                raise ValueError(f"measurement_id {m!r} already used for "
-                                 "different evidence (global reuse)")
-        if mids and all(m in self._measurement_seen for m in mids):
-            return False  # same measurements, already learned
+        if rec.decision == "keep":
+            for m, mfp in measurements.items():
+                seen_fp = self._measurement_seen.get(m)
+                if seen_fp is not None and seen_fp != mfp:
+                    raise ValueError(
+                        f"measurement_id {m!r} already used for a "
+                        "different measurement record (global reuse)")
+        # Unknown / catalogue-mismatched candidates have NO ranking
+        # effect: the attempt is remembered (dedup/identity), but no
+        # area statistics move, so a forged area cannot poison the
+        # ranking of a real candidate.
+        known = {c.id: c for c in CATALOGUE}.get(rec.candidate)
+        ranking_eligible = (
+            known is not None and known.status == "candidate"
+            and known.area == rec.area
+            and known.gain_kind == rec.gain_kind
+            and (rec.effort is None
+                 or float(rec.effort) == float(known.effort)))
+        if not ranking_eligible:
+            self._attempts[rec.attempt_id] = identity
+            self._evidence_seen.add(rec.evidence_fingerprint)
+            return True
         key = (rec.area, rec.gain_kind)
         # compute before mutating, so a bad record changes nothing
         gain_entry = None
@@ -400,8 +453,9 @@ class GasGiantBrain:
             gain_entry = [total, n + 1]
         self._attempts[rec.attempt_id] = identity
         self._evidence_seen.add(rec.evidence_fingerprint)
-        for m in mids:
-            self._measurement_seen[m] = rec.evidence_fingerprint
+        if rec.decision == "keep":
+            for m, mfp in measurements.items():
+                self._measurement_seen[m] = mfp
         self.area_attempts[key] = self.area_attempts.get(key, 0) + 1
         if gain_entry is not None:
             self.area_gain[key] = gain_entry
@@ -712,6 +766,61 @@ def _json_value_ok(v, depth=0):
         return all(_json_value_ok(x, depth + 1) for x in v)
     return v is None or isinstance(v, (str, bool))
 
+_MEASUREMENT_ID_KEYS = ("measurement_id", "measurement_uuid", "run_id")
+
+def _normalized_measurement_id(v):
+    """Normalized measurement identity, separate from experiment
+    identity: 1, "1", " 001 " are one measurement; empty/blank,
+    bool, float, list/dict are not identities at all (None)."""
+    if type(v) is int:
+        return str(v)
+    if isinstance(v, str):
+        t = v.strip()
+        if not t:
+            return None
+        body = t[1:] if t[:1] in "+-" else t
+        if body.isdigit():
+            return str(int(t))
+        return t
+    return None
+
+def _record_measurement_id(record):
+    """The one normalized identity of an original bench execution.
+    Every identity key present must agree after normalization;
+    a malformed/empty identity value poisons the record (None with
+    _record_measurement_id_bad distinguishing absent from malformed
+    is unnecessary: keep-grade evidence requires an ID either way)."""
+    if not isinstance(record, dict):
+        return None
+    found = set()
+    for k in _MEASUREMENT_ID_KEYS:
+        if k in record and record[k] is not None:
+            nid = _normalized_measurement_id(record[k])
+            if nid is None:
+                return None
+            found.add(nid)
+    if "measurement_ids" in record and record["measurement_ids"] is not None:
+        ids = record["measurement_ids"]
+        if not isinstance(ids, (list, tuple)) or not ids:
+            return None
+        for x in ids:
+            nid = _normalized_measurement_id(x)
+            if nid is None:
+                return None
+            found.add(nid)
+    return found.pop() if len(found) == 1 else None
+
+def _measurement_id_malformed(record):
+    """True if any identity field is present but malformed/empty/
+    contradictory (vs simply absent)."""
+    if not isinstance(record, dict):
+        return True
+    present = [k for k in _MEASUREMENT_ID_KEYS
+               if k in record and record[k] is not None]
+    if "measurement_ids" in record and record["measurement_ids"] is not None:
+        present.append("measurement_ids")
+    return bool(present) and _record_measurement_id(record) is None
+
 def _mean(vals): return sum(vals) / len(vals)
 def _pstdev(vals):
     m = _mean(vals)
@@ -721,7 +830,7 @@ def _sstdev(vals):
     m = _mean(vals)
     return math.sqrt(sum((v - m) ** 2 for v in vals) / (len(vals) - 1))
 
-def parse_llama_bench(text) -> list[dict]:
+def parse_llama_bench(text, *, strict=False) -> list[dict]:
     """Parse llama-bench JSON output.
 
     Strict and crash-free. Repeated measurements of the same workload
@@ -735,38 +844,46 @@ def parse_llama_bench(text) -> list[dict]:
     The workload fingerprint covers model identity incl. SHA, seed,
     n_depth, mmap, batch/ubatch, threads and KV types (reps/samples
     are measurements, not workload). Full original records preserved."""
+    # strict=True is the all-record verification mode: EVERY input
+    # record must survive parsing and grouping. A malformed original
+    # can never be silently discarded while the rest keeps.
     if not isinstance(text, str) or not text.strip():
+        if strict:
+            raise ValueError("bench records missing (strict all-record)")
         return []
     try:
         data = json.loads(text, object_pairs_hook=_reject_duplicate_keys,
                           parse_constant=_reject_constant)
-    except Exception:
+    except Exception as e:
+        if strict:
+            raise ValueError(f"bench records unparseable (strict): {e}")
         return []
     if isinstance(data, list):
         rows = data
-    elif isinstance(data, dict) and isinstance(data.get("results"), list):
+    elif isinstance(data, dict) and isinstance(data.get("results"), list) \
+            and set(data) <= {"results"}:
         rows = data["results"]
     else:
+        if strict:
+            raise ValueError("bench records shape invalid (strict)")
         return []
+    if strict and not rows:
+        raise ValueError("bench records empty (strict all-record)")
     # duplicate measurement IDs: same measurement counted twice is
     # corrupt evidence; every row carrying a duplicated ID is dropped
-    _mid_keys = ("measurement_id", "measurement_uuid", "run_id")
     _mid_seen, _mid_dup = {}, set()
     for r in rows:
         if isinstance(r, dict):
-            for k in _mid_keys:
-                v = r.get(k)
-                if isinstance(v, (str, int)) and not isinstance(v, bool):
-                    key = (k, str(v))
-                    if key in _mid_seen: _mid_dup.add(key)
-                    _mid_seen[key] = True
+            nid = _record_measurement_id(r)
+            if nid is not None:
+                if nid in _mid_seen: _mid_dup.add(nid)
+                _mid_seen[nid] = True
     groups, order = {}, []
     for r in rows:
-        if isinstance(r, dict) and any(
-                (k, str(r.get(k))) in _mid_dup for k in _mid_keys
-                if isinstance(r.get(k), (str, int))
-                and not isinstance(r.get(k), bool)):
+        if isinstance(r, dict) and _record_measurement_id(r) in _mid_dup:
             continue
+        if isinstance(r, dict) and _measurement_id_malformed(r):
+            continue  # empty/malformed/contradictory identity poisons row
         if not isinstance(r, dict) or not _json_value_ok(r):
             continue
         tok_s = r.get("avg_ts")
@@ -872,6 +989,13 @@ def parse_llama_bench(text) -> list[dict]:
                     or any(not isinstance(x, str) or not x for x in v)):
                 continue
             treatment["backends"] = list(v)
+        # samples_complete: a declaration, not decoration. Non-bool
+        # poisons; False means the samples present are partial even
+        # if a list is attached; True with no samples at all (checked
+        # below, after ns derivation) is a contradiction.
+        declared_complete = r.get("samples_complete")
+        if declared_complete is not None and type(declared_complete) is not bool:
+            continue
         reps = r.get("reps", r.get("n_reps"))
         if reps is not None and (type(reps) is not int or reps <= 0
                                  or reps > 100000):
@@ -911,6 +1035,9 @@ def parse_llama_bench(text) -> list[dict]:
             if reps is not None and reps != len(sns):
                 continue
             derived_ts = [1e9 * ntok / v for v in sns]
+            if any(not math.isfinite(v) or v <= 0 or v > MAX_TOK_S
+                   for v in derived_ts):
+                continue
             if samples is not None:
                 if len(samples) != len(derived_ts) or any(
                         abs(a - b) > max(0.01, 0.001 * b)
@@ -921,6 +1048,12 @@ def parse_llama_bench(text) -> list[dict]:
                 if abs(float(tok_s) - _mean(samples)) > max(
                         0.01, 0.001 * _mean(samples)):
                     continue
+                if stddev is not None:
+                    tol = max(0.01, 0.01 * max(_pstdev(samples),
+                                               _sstdev(samples)))
+                    if min(abs(float(stddev) - _pstdev(samples)),
+                           abs(float(stddev) - _sstdev(samples))) > tol:
+                        continue  # stddev_ts contradicts samples_ns
         for _nf, _vals in (("avg_ns", sns), ("stddev_ns", sns)):
             v = r.get(_nf)
             if v is not None:
@@ -933,7 +1066,32 @@ def parse_llama_bench(text) -> list[dict]:
                         if _nf != "stddev_ns" or abs(
                                 v - _sstdev(_vals)) > max(1.0, 0.01 * max(_sstdev(_vals), 1.0)):
                             valid = False; break
+                elif _nf == "avg_ns":
+                    # no samples_ns: avg_ns must still agree with avg_ts
+                    implied_ts = 1e9 * ntok / v
+                    if (not math.isfinite(implied_ts)
+                            or implied_ts > MAX_TOK_S
+                            or abs(float(tok_s) - implied_ts)
+                            > max(0.01, 0.001 * implied_ts)):
+                        valid = False; break
+                else:
+                    # stddev_ns alone: convert through avg_ns (declared
+                    # or implied by avg_ts) and check vs stddev_ts;
+                    # with no stddev_ts it must at least be plausible
+                    avg_ns = r.get("avg_ns")
+                    if type(avg_ns) is not int or avg_ns <= 0:
+                        avg_ns = 1e9 * ntok / float(tok_s)
+                    implied_sd_ts = float(tok_s) * v / avg_ns
+                    if not math.isfinite(implied_sd_ts) \
+                            or implied_sd_ts > MAX_TOK_S:
+                        valid = False; break
+                    if stddev is not None and abs(
+                            float(stddev) - implied_sd_ts) > max(
+                            0.01, 0.05 * max(implied_sd_ts, float(stddev))):
+                        valid = False; break
         if not valid: continue
+        if declared_complete is True and samples is None:
+            continue  # claims complete samples, carries none
         try:
             fp = _workload_fingerprint(workload) if workload else None
         except (ValueError, TypeError):
@@ -943,14 +1101,14 @@ def parse_llama_bench(text) -> list[dict]:
             tfp = treatment_fingerprint(treatment) if treatment else None
         except (ValueError, TypeError):
             continue
-        mids = [str(r[k]) for k in _mid_keys
-                if isinstance(r.get(k), (str, int))
-                and not isinstance(r.get(k), bool)]
+        nid = _record_measurement_id(r)
+        mids = [nid] if nid is not None else []
         entry = {"workload": workload, "treatment": treatment,
                  "treatment_fingerprint": tfp, "measurement_ids": mids,
                  "avg": float(tok_s),
                  "stddev": float(stddev) if stddev is not None else None,
                  "samples": samples, "reps": reps if reps is not None else 1,
+                 "complete": bool(samples) and declared_complete is not False,
                  "record": dict(r)}
         gkey = (fp, tfp)
         if gkey not in groups:
@@ -963,7 +1121,7 @@ def parse_llama_bench(text) -> list[dict]:
         workload = entries[0]["workload"]
         treatment = entries[0]["treatment"]
         all_samples = [v for e in entries if e["samples"] for v in e["samples"]]
-        have_all_samples = all(e["samples"] for e in entries)
+        have_all_samples = all(e["complete"] for e in entries)
         total_reps = sum(e["reps"] for e in entries)
         if total_reps > 100000 or len(entries) > 10000:
             continue  # aggregation beyond plausible bounds: not evidence
@@ -1030,6 +1188,13 @@ def parse_llama_bench(text) -> list[dict]:
                                        if samples is not None else None),
                     "record": entries[0]["record"],
                     "records": [e["record"] for e in entries]})
+    if strict:
+        accounted = sum(g["declared_rows"] for g in out)
+        if accounted != len(rows):
+            raise ValueError(
+                f"strict all-record verification: {accounted} of "
+                f"{len(rows)} original records survived parsing; a "
+                "malformed original cannot be discarded")
     return out
 
 _LOGITS_DTYPES = {"f16": ("e", 2), "f32": ("f", 4), "f64": ("d", 8)}
@@ -1273,6 +1438,46 @@ TREATMENT_FIELDS = frozenset({
     "baseline_executable_sha256", "candidate_executable_sha256"})
 DEFAULT_PERMITTED_TREATMENT_FIELDS = tuple(sorted(TREATMENT_FIELDS))
 
+_LOGITS_COVERAGE_KEYS = ("logits_coverage_rows", "expected_logits_rows",
+                         "coverage_rows", "logits_rows")
+
+def _logits_coverage_required(workload):
+    vals = [workload[k] for k in _LOGITS_COVERAGE_KEYS if k in workload]
+    if not vals:
+        return None
+    if any(type(v) is not int or v <= 0 for v in vals):
+        raise ValueError("logits coverage rows must be a positive int")
+    if len(set(vals)) != 1:
+        raise ValueError("logits coverage aliases contradict each other")
+    return vals[0]
+
+def _validate_treatment_value(field_name, v):
+    if field_name in ("build_commit", "baseline_build_commit",
+                      "candidate_build_commit", "build_type", "backend",
+                      "cpu_info", "gpu_info", "kernel"):
+        if not isinstance(v, str) or not v:
+            raise ValueError(f"treatment {field_name} must be a non-empty string")
+    elif field_name in ("executable_sha256", "baseline_executable_sha256",
+                        "candidate_executable_sha256"):
+        if not isinstance(v, str) or len(v) != 64 or any(
+                c not in "0123456789abcdefABCDEF" for c in v):
+            raise ValueError(f"treatment {field_name} must be sha256 hex")
+    elif field_name == "build_number":
+        if type(v) is not int or v < 0:
+            raise ValueError("treatment build_number must be a non-negative int")
+    elif field_name == "backends":
+        if (not isinstance(v, (list, tuple)) or not v
+                or any(not isinstance(x, str) or not x for x in v)):
+            raise ValueError("treatment backends must be non-empty strings")
+    elif field_name == "flags":
+        if isinstance(v, str):
+            if not v:
+                raise ValueError("treatment flags must be non-empty")
+        elif (not isinstance(v, (list, tuple))
+              or any(not isinstance(x, str) or not x for x in v)):
+            raise ValueError("treatment flags must be a string or list of strings")
+    _canonical(v)  # canonical-checkable, finite, acyclic
+
 @dataclass(frozen=True)
 class ExperimentPlan:
     """Workload vs permitted-treatment separation, declared up front.
@@ -1282,35 +1487,74 @@ class ExperimentPlan:
     commit, executable, flags, kernel...): baseline/candidate build
     commits differing is the treatment, never a workload difference.
     A plan naming a workload field as permitted treatment, or a
-    treatment field inside the workload, is rejected."""
+    treatment field inside the workload, is rejected. EVERY declared
+    per-arm treatment value is enforced against the experiment
+    treatment and the bench originals at verification -- a declared
+    backend/flags/kernel that the evidence does not carry, or
+    contradicts, cannot keep. `logits_coverage_rows` declares how
+    many logits rows the correctness evidence must cover."""
     workload: dict
     permitted_treatment_fields: tuple = DEFAULT_PERMITTED_TREATMENT_FIELDS
     baseline_treatment: dict = field(default_factory=dict)
     candidate_treatment: dict = field(default_factory=dict)
+    logits_coverage_rows: int | None = None
     def __post_init__(self):
+        if not isinstance(self.workload, (dict, MappingProxyType)):
+            raise ValueError("plan workload must be a dict")
         workload_fingerprint(self.workload)
         bad = TREATMENT_FIELDS & set(_thaw(self.workload))
         if bad:
             raise ValueError(f"treatment fields {sorted(bad)} inside "
                              "workload descriptor; build identity is "
                              "treatment, not workload")
+        if isinstance(self.permitted_treatment_fields, (str, bytes)) \
+                or not isinstance(self.permitted_treatment_fields,
+                                  (list, tuple)):
+            raise ValueError("permitted_treatment_fields must be a list/tuple")
         permitted = tuple(self.permitted_treatment_fields)
         if any(not isinstance(f, str) or not f for f in permitted):
             raise ValueError("permitted_treatment_fields must be strings")
+        if len(set(permitted)) != len(permitted):
+            raise ValueError("permitted_treatment_fields has duplicates")
+        unknown = set(permitted) - TREATMENT_FIELDS
+        if unknown:
+            raise ValueError(f"permitted treatment fields {sorted(unknown)} "
+                             "are not treatment fields (workload fields "
+                             "cannot be permitted treatment)")
         object.__setattr__(self, "permitted_treatment_fields", permitted)
         for name in ("baseline_treatment", "candidate_treatment"):
-            t = _thaw(getattr(self, name)) or {}
+            raw = getattr(self, name)
+            if raw is None:
+                raw = {}
+            if not isinstance(raw, (dict, MappingProxyType)):
+                raise ValueError(f"{name} must be a dict")
+            t = _thaw(raw)
             extra = set(t) - set(permitted)
             if extra:
                 raise ValueError(f"{name} fields {sorted(extra)} not in "
                                  "permitted treatment descriptor")
+            for f, v in t.items():
+                _validate_treatment_value(f, v)
             object.__setattr__(self, name, _freeze(t))
+        coverage = self.logits_coverage_rows
+        workload_coverage = _logits_coverage_required(_thaw(self.workload))
+        if coverage is not None:
+            if type(coverage) is not int or coverage <= 0:
+                raise ValueError("logits_coverage_rows must be a positive int")
+            if workload_coverage is not None and workload_coverage != coverage:
+                raise ValueError("plan logits coverage contradicts workload")
+        elif workload_coverage is not None:
+            coverage = workload_coverage
+            object.__setattr__(self, "logits_coverage_rows", coverage)
         object.__setattr__(self, "workload", _freeze(_thaw(self.workload)))
     def to_dict(self):
-        return {"workload": _thaw(self.workload),
-                "permitted_treatment_fields": list(self.permitted_treatment_fields),
-                "baseline_treatment": _thaw(self.baseline_treatment),
-                "candidate_treatment": _thaw(self.candidate_treatment)}
+        d = {"workload": _thaw(self.workload),
+             "permitted_treatment_fields": list(self.permitted_treatment_fields),
+             "baseline_treatment": _thaw(self.baseline_treatment),
+             "candidate_treatment": _thaw(self.candidate_treatment)}
+        if self.logits_coverage_rows is not None:
+            d["logits_coverage_rows"] = self.logits_coverage_rows
+        return d
     @classmethod
     def from_dict(cls, d):
         if isinstance(d, cls): return d
@@ -1318,15 +1562,23 @@ class ExperimentPlan:
             raise ValueError("plan must be an ExperimentPlan or dict")
         d = _thaw(d)
         unknown = set(d) - {"workload", "permitted_treatment_fields",
-                            "baseline_treatment", "candidate_treatment"}
+                            "baseline_treatment", "candidate_treatment",
+                            *_LOGITS_COVERAGE_KEYS}
         if unknown or "workload" not in d:
             raise ValueError(f"plan descriptor invalid: {sorted(unknown)}")
+        coverage_vals = [d[k] for k in _LOGITS_COVERAGE_KEYS
+                         if d.get(k) is not None]
+        if len(set(map(repr, coverage_vals))) > 1:
+            raise ValueError("plan logits coverage aliases contradict")
+        permitted = d.get("permitted_treatment_fields")
         return cls(workload=d["workload"],
                    permitted_treatment_fields=tuple(
-                       d.get("permitted_treatment_fields")
-                       or DEFAULT_PERMITTED_TREATMENT_FIELDS),
+                       DEFAULT_PERMITTED_TREATMENT_FIELDS
+                       if permitted is None else permitted),
                    baseline_treatment=d.get("baseline_treatment") or {},
-                   candidate_treatment=d.get("candidate_treatment") or {})
+                   candidate_treatment=d.get("candidate_treatment") or {},
+                   logits_coverage_rows=(coverage_vals[0]
+                                         if coverage_vals else None))
 
 def _arm_build_identity(treatment, arm):
     """(build_commit, executable_sha256) declared for one arm, flat
@@ -1338,15 +1590,61 @@ def _arm_build_identity(treatment, arm):
     return commit, exe
 
 def _measurement_ids_of(row):
+    """Normalized measurement IDs declared by a bench summary row.
+    Empty/malformed values are not identities and never appear."""
     row = _thaw(row) if isinstance(row, (dict, MappingProxyType)) else {}
     ids = []
     if isinstance(row.get("measurement_ids"), (list, tuple)):
-        ids += [str(x) for x in row["measurement_ids"]
-                if isinstance(x, (str, int)) and not isinstance(x, bool)]
-    for k in ("measurement_id", "measurement_uuid", "run_id"):
-        if isinstance(row.get(k), (str, int)) and not isinstance(row.get(k), bool):
-            if str(row[k]) not in ids: ids.append(str(row[k]))
+        for x in row["measurement_ids"]:
+            nid = _normalized_measurement_id(x)
+            if nid is not None and nid not in ids:
+                ids.append(nid)
+    nid = _record_measurement_id(
+        {k: row[k] for k in _MEASUREMENT_ID_KEYS if k in row})
+    if nid is not None and nid not in ids:
+        ids.append(nid)
     return ids
+
+def _measurement_fingerprints(bench_rows):
+    """measurement_id -> fingerprint of the ORIGINAL record it names
+    (identity keys removed, everything else canonical). This is the
+    normalized measurement identity: reuse is legitimate iff the
+    fingerprint is identical, whatever experiment reuses it. Rows
+    without originals fingerprint their summary evidence instead."""
+    out = {}
+    if not isinstance(bench_rows, (dict, MappingProxyType)):
+        return out
+    for arm in ("baseline", "candidate"):
+        row = _thaw(bench_rows.get(arm)) if isinstance(
+            bench_rows.get(arm), (dict, MappingProxyType)) else {}
+        records = row.get("records") if isinstance(row.get("records"), list) else []
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            nid = _record_measurement_id(rec)
+            if nid is None:
+                continue
+            body = {k: v for k, v in rec.items()
+                    if k not in _MEASUREMENT_ID_KEYS
+                    and k != "measurement_ids"}
+            try:
+                canon = json.dumps(_canonical(body), sort_keys=True,
+                                   separators=(",", ":"))
+            except (ValueError, TypeError):
+                continue
+            out[nid] = hashlib.sha256(canon.encode()).hexdigest()
+        if not records:
+            for nid in _measurement_ids_of(row):
+                body = {k: row.get(k) for k in
+                        ("workload", "treatment", "samples_ts", "reps",
+                         "tok_s", "model_sha256")}
+                try:
+                    canon = json.dumps(_canonical(body), sort_keys=True,
+                                       separators=(",", ":"))
+                except (ValueError, TypeError):
+                    continue
+                out.setdefault(nid, hashlib.sha256(canon.encode()).hexdigest())
+    return out
 
 def _bench_artifact_hashes(bench_rows):
     """Content addresses of original bench records, per arm."""
@@ -1365,7 +1663,7 @@ def _bench_artifact_hashes(bench_rows):
     return out
 
 
-def _bench_row_problems(row, arm, workload, samples, treatment=None, plan=None):
+def _bench_row_problems(row, arm, workload, samples, treatment=None, plan=None, policy=None):
     """One arm's bench row: summary recomputed from the ORIGINAL
     llama-bench records (content-addressed artifacts). A summary that
     contradicts its originals, missing per-arm model hash, missing
@@ -1373,6 +1671,7 @@ def _bench_row_problems(row, arm, workload, samples, treatment=None, plan=None):
     if not isinstance(row, (dict, MappingProxyType)) or not row:
         return [f"{arm} bench row missing"]
     row = _thaw(row); problems = []
+    strict = policy is None or _policy_is_current(policy)
     rw = row.get("workload")
     if not isinstance(rw, dict) or not rw:
         return [f"{arm} bench row has no workload descriptor"]
@@ -1405,17 +1704,25 @@ def _bench_row_problems(row, arm, workload, samples, treatment=None, plan=None):
                             f"workload {workload.get(f)!r}")
         if f in ("n_prompt", "n_gen", "n_threads", "seed") and f not in rw:
             problems.append(f"{arm} bench row workload missing {f}")
-    # measurement IDs required, unique within arm
+    # measurement IDs required, unique within arm, normalized;
+    # empty/malformed declared IDs are problems, never identities
     mids = _measurement_ids_of(row)
     if not mids:
         problems.append(f"{arm} measurement ID required")
     declared_ids = row.get("measurement_ids")
     if not isinstance(declared_ids, (list, tuple)) or not declared_ids:
         problems.append(f"{arm} measurement_ids list required")
-    elif sorted(str(x) for x in declared_ids) != sorted(mids):
-        problems.append(f"{arm} measurement_ids contradict measurement_id")
-    if len(mids) != len(set(mids)):
-        problems.append(f"{arm} duplicate measurement IDs")
+    else:
+        normalized = [_normalized_measurement_id(x) for x in declared_ids]
+        if any(n is None for n in normalized):
+            problems.append(f"{arm} measurement_ids contains empty/malformed ID")
+        elif len(normalized) != len(set(normalized)):
+            problems.append(f"{arm} duplicate measurement IDs")
+        elif sorted(normalized) != sorted(mids):
+            problems.append(f"{arm} measurement_ids contradict measurement_id")
+    if _measurement_id_malformed(
+            {k: row[k] for k in _MEASUREMENT_ID_KEYS if k in row}):
+        problems.append(f"{arm} measurement_id empty/malformed/contradictory")
     # original artifacts required; declared rows == actual records
     records = row.get("records")
     if not isinstance(records, list) or not records:
@@ -1423,19 +1730,61 @@ def _bench_row_problems(row, arm, workload, samples, treatment=None, plan=None):
                         "(content-addressed artifacts)")
         records = []
     for declared_key in ("declared_rows", "measurement_count"):
-        if row.get(declared_key) is not None and \
-                row.get(declared_key) != len(records):
+        v = row.get(declared_key)
+        if v is not None and (type(v) is not int or v != len(records)):
             problems.append(f"{arm} declared {declared_key}="
-                            f"{row.get(declared_key)!r} != actual "
-                            f"{len(records)} records")
+                            f"{v!r} != actual {len(records)} records")
     if records and row.get("declared_rows") is None:
         problems.append(f"{arm} declared_rows required (= actual records)")
+    if strict and records:
+        # STRICT all-record verification: every original record is
+        # individually valid, carries its own per-execution
+        # measurement identity and its own complete samples. A
+        # malformed original cannot be discarded while the rest
+        # keeps; an execution with empty ID or no samples is not
+        # evidence.
+        if "record" in row and row["record"] != records[0]:
+            problems.append(f"{arm} summary record contradicts originals[0]")
+        record_ids = []
+        for i, rec in enumerate(records):
+            if not isinstance(rec, dict) or not rec:
+                problems.append(f"{arm} original record {i} malformed")
+                continue
+            nid = _record_measurement_id(rec)
+            if nid is None:
+                problems.append(
+                    f"{arm} original record {i} has no per-execution "
+                    "measurement identity (empty/malformed/missing ID)")
+            else:
+                record_ids.append(nid)
+            try:
+                single = parse_llama_bench(json.dumps([rec]), strict=True)
+            except Exception as e:
+                problems.append(f"{arm} original record {i} malformed: {e}")
+                continue
+            if len(single) != 1 or not single[0]["samples_complete"] \
+                    or single[0]["samples_ts"] is None:
+                problems.append(
+                    f"{arm} original record {i} has no complete samples")
+            elif single[0]["workload_fingerprint"] != fp:
+                problems.append(
+                    f"{arm} original record {i} workload contradicts summary")
+        if len(record_ids) != len(set(record_ids)):
+            problems.append(f"{arm} duplicate per-execution measurement IDs")
+        if sorted(record_ids) != sorted(mids):
+            problems.append(
+                f"{arm} summary measurement IDs != per-execution IDs "
+                "of original records")
     # recompute performance from originals; summary cannot contradict
     if records:
         try:
-            recomputed = parse_llama_bench(json.dumps(records))
-        except Exception:
+            recomputed = parse_llama_bench(json.dumps(records),
+                                           strict=strict)
+        except Exception as e:
             recomputed = []
+            if strict:
+                problems.append(f"{arm} original records strict "
+                                f"verification failed: {e}")
         if len(recomputed) != 1:
             problems.append(f"{arm} original records do not recompute to "
                             f"exactly one workload/treatment group "
@@ -1460,11 +1809,38 @@ def _bench_row_problems(row, arm, workload, samples, treatment=None, plan=None):
             if row.get("treatment_fingerprint") != rc["treatment_fingerprint"]:
                 problems.append(f"{arm} treatment fingerprint contradicts originals")
     rs = row.get("samples_ts")
-    if not isinstance(rs, list) or [float(v) for v in rs] != list(samples):
+    if not isinstance(rs, list) or any(not _finite_number(v) for v in rs) \
+            or [float(v) for v in rs] != list(samples):
         problems.append(f"{arm} bench row samples do not match timing samples")
-    if row.get("reps") != len(samples):
+    if type(row.get("reps")) is not int or row.get("reps") != len(samples):
         problems.append(f"{arm} bench row reps != sample count")
-    if row.get("samples_complete") is False:
+    if strict:
+        if row.get("samples_complete") is not True:
+            problems.append(f"{arm} bench row samples_complete must be "
+                            "exactly True (partial/undeclared is not evidence)")
+        # summary alias fields, when present, cannot contradict
+        for alias, expect in (("avg_ts", _mean(samples)),
+                              ("avg", _mean(samples))):
+            if alias in row and (not _finite_number(row[alias])
+                                 or not math.isclose(float(row[alias]), expect,
+                                                     rel_tol=1e-9, abs_tol=1e-9)):
+                problems.append(f"{arm} bench row {alias} contradicts samples")
+        if "stddev_ts" in row and row["stddev_ts"] is not None and (
+                not _finite_number(row["stddev_ts"]) or not math.isclose(
+                    float(row["stddev_ts"]), _pstdev(samples),
+                    rel_tol=1e-6, abs_tol=1e-9)):
+            problems.append(f"{arm} bench row stddev_ts contradicts samples")
+        if "partial_samples_ts" in row and row["partial_samples_ts"] is not None:
+            problems.append(f"{arm} bench row carries partial samples")
+        rt0 = row.get("treatment") or {}
+        if "build_commit" in row and row["build_commit"] != rt0.get("build_commit"):
+            problems.append(f"{arm} bench row build_commit contradicts treatment")
+        for f in ("seed", "n_depth", "n_parallel", "cpu_mask", "cpu_strict",
+                  "poll", "use_mmap", "flash_attn", "n_prompt", "n_gen",
+                  "n_batch", "n_ubatch", "n_threads", "type_k", "type_v"):
+            if f in row and row[f] is not None and f in rw and row[f] != rw[f]:
+                problems.append(f"{arm} bench row {f} contradicts row workload")
+    elif row.get("samples_complete") is False:
         problems.append(f"{arm} bench row samples incomplete (partial)")
     tok = row.get("tok_s")
     if not _finite_number(tok) or not math.isclose(
@@ -1491,11 +1867,14 @@ def _bench_row_problems(row, arm, workload, samples, treatment=None, plan=None):
     return problems
 
 def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
-                       treatment, timing_samples, bench_rows, plan=None):
+                       treatment, timing_samples, bench_rows, plan=None,
+                       policy=None, logits_shape=None):
     """Workload-evidence completeness. Any problem => revert with no
     performance reward (diagnostic gain only)."""
     problems = []
     w, t = _thaw(workload), _thaw(treatment)
+    strict = policy is None or _policy_is_current(policy)
+    policy = VERIFICATION_POLICY if policy is None else policy
     # candidate ID / area match treatment (and catalogue when known)
     if t.get("candidate") != candidate:
         problems.append(f"treatment candidate {t.get('candidate')!r} != "
@@ -1533,15 +1912,71 @@ def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
     if plan is not None:
         if workload_fingerprint(w) != workload_fingerprint(plan.workload):
             problems.append("workload does not match ExperimentPlan workload")
+        # EVERY declared plan treatment value is enforced (current
+        # policy): it must be carried, identically, by the experiment
+        # treatment (nested arm dict or flat arm_field) and/or the
+        # bench originals' treatment -- and contradicted by neither.
         for arm, pt in (("baseline", plan.baseline_treatment),
                         ("candidate", plan.candidate_treatment)):
-            commit, exe = _arm_build_identity(t, arm)
-            pcommit = _thaw(pt).get("build_commit")
-            pexe = _thaw(pt).get("executable_sha256")
-            if pcommit is not None and commit != pcommit:
-                problems.append(f"treatment {arm} build_commit != plan")
-            if pexe is not None and str(exe).lower() != str(pexe).lower():
-                problems.append(f"treatment {arm} executable != plan")
+            declared = _thaw(pt)
+            nested = t.get(arm) if isinstance(t.get(arm), dict) else {}
+            bench_t = {}
+            if isinstance(bench_rows, (dict, MappingProxyType)) and \
+                    isinstance(bench_rows.get(arm), (dict, MappingProxyType)):
+                bench_t = _thaw(bench_rows[arm]).get("treatment") or {}
+            if strict:
+                extra_nested = set(nested) - set(plan.permitted_treatment_fields)
+                if extra_nested:
+                    problems.append(
+                        f"treatment {arm} fields {sorted(extra_nested)} "
+                        "not permitted by plan")
+                for f in declared:
+                    sources = []
+                    if f in nested:
+                        sources.append(("treatment", nested[f]))
+                    flat = f"{arm}_{f}"
+                    if flat in t:
+                        sources.append(("treatment", t[flat]))
+                    if f in bench_t:
+                        sources.append(("bench originals", bench_t[f]))
+                    if not sources:
+                        problems.append(
+                            f"plan {arm} treatment {f}={declared[f]!r} "
+                            "not carried by treatment or bench evidence")
+                    for where, v in sources:
+                        same = (str(v).lower() == str(declared[f]).lower()
+                                if f == "executable_sha256"
+                                else _thaw(v) == _thaw(declared[f]))
+                        if not same:
+                            problems.append(
+                                f"plan {arm} treatment {f}={declared[f]!r} "
+                                f"contradicted by {where} value {v!r}")
+            else:
+                commit, exe = _arm_build_identity(t, arm)
+                pcommit = declared.get("build_commit")
+                pexe = declared.get("executable_sha256")
+                if pcommit is not None and commit != pcommit:
+                    problems.append(f"treatment {arm} build_commit != plan")
+                if pexe is not None and str(exe).lower() != str(pexe).lower():
+                    problems.append(f"treatment {arm} executable != plan")
+    # logits coverage rows: declared coverage (plan or workload)
+    # must be met by the correctness evidence rows
+    if strict and logits_shape is not None:
+        try:
+            required_rows = _logits_coverage_required(w)
+        except ValueError as e:
+            problems.append(str(e)); required_rows = None
+        if plan is not None and plan.logits_coverage_rows is not None:
+            if required_rows is not None and \
+                    required_rows != plan.logits_coverage_rows:
+                problems.append("logits coverage plan/workload contradict")
+            required_rows = plan.logits_coverage_rows
+        if required_rows is not None:
+            rows_covered = math.prod(logits_shape[:-1]) if len(logits_shape) > 1 else 1
+            if rows_covered < required_rows:
+                problems.append(
+                    f"logits coverage {rows_covered} rows < declared "
+                    f"{required_rows} rows")
     # workload completeness
     sha = w.get("model_sha256")
     if not isinstance(sha, str) or len(sha) != 64 or any(
@@ -1562,7 +1997,7 @@ def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
             problems.append("workload n_prompt/n_gen invalid")
     # min samples per arm (fixed policy)
     samples = _validate_timing_samples(timing_samples, require_arms=True)
-    minimum = VERIFICATION_POLICY["min_samples_per_arm"]
+    minimum = policy["min_samples_per_arm"]
     for arm in ("baseline", "candidate"):
         if len(samples[arm]) < minimum:
             problems.append(f"{arm} has {len(samples[arm])} samples < "
@@ -1576,7 +2011,7 @@ def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
         for arm in ("baseline", "candidate"):
             problems += _bench_row_problems(bench_rows[arm], arm, w,
                                             samples[arm], treatment=t,
-                                            plan=plan)
+                                            plan=plan, policy=policy)
             rw = _thaw(bench_rows[arm]).get("workload") \
                 if isinstance(bench_rows[arm], (dict, MappingProxyType)) else None
             if isinstance(rw, dict) and rw:
@@ -1592,11 +2027,13 @@ def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
     return problems
 
 def _derive_outcome(*, candidate, area, gain_kind, effort, workload,
-                    treatment, logits, timing_samples, bench_rows, plan=None):
+                    treatment, logits, timing_samples, bench_rows, plan=None,
+                    policy=None):
     """The one derivation, under the fixed verification policy.
     Correctness failure or incomplete evidence: measured_gain is None
     (excluded from performance reward); the observed gain is reported
     separately as diagnostic_gain and never teaches the brain."""
+    policy = VERIFICATION_POLICY if policy is None else policy
     meta = _validate_logits_metadata(logits, require_evidence=True)
     samples = _validate_timing_samples(timing_samples, require_arms=True)
     vocab = _workload_vocab(workload)
@@ -1624,7 +2061,8 @@ def _derive_outcome(*, candidate, area, gain_kind, effort, workload,
     problems = _evidence_problems(
         candidate=candidate, area=area, gain_kind=gain_kind, effort=effort,
         workload=workload, treatment=treatment,
-        timing_samples=timing_samples, bench_rows=bench_rows, plan=plan)
+        timing_samples=timing_samples, bench_rows=bench_rows, plan=plan,
+        policy=policy, logits_shape=meta["shape"])
     if problems:
         return {"decision": "revert",
                 "reason": "incomplete workload evidence: " + "; ".join(problems),
@@ -1633,8 +2071,8 @@ def _derive_outcome(*, candidate, area, gain_kind, effort, workload,
     gate = decide(correctness_ok=True,
                   baseline_tok_s=stats["baseline_tok_s"],
                   candidate_tok_s=stats["candidate_tok_s"],
-                  min_gain=VERIFICATION_POLICY["min_gain"],
-                  noise_margin=VERIFICATION_POLICY["noise_margin"],
+                  min_gain=policy["min_gain"],
+                  noise_margin=policy["noise_margin"],
                   baseline_workload=_thaw(workload),
                   candidate_workload=_thaw(workload),
                   baseline_stddev=stats["baseline_stddev"],
@@ -1643,10 +2081,10 @@ def _derive_outcome(*, candidate, area, gain_kind, effort, workload,
             "correctness_ok": True, **stats}
 
 def _evidence_fingerprint(workload_fp, treatment_fp, logits, samples,
-                          bench_rows, plan=None):
+                          bench_rows, plan=None, policy=None):
     payload = {"workload_fingerprint": workload_fp,
                "treatment_fingerprint": treatment_fp,
-               "policy_fingerprint": verification_policy_fingerprint(),
+               "policy_fingerprint": verification_policy_fingerprint(policy),
                "logits": _thaw(logits), "timing_samples": _thaw(samples),
                "bench_rows": _thaw(bench_rows) if bench_rows else None,
                "bench_artifact_hashes": _bench_artifact_hashes(bench_rows),
@@ -1845,16 +2283,21 @@ class VerifiedExperiment:
             raise ValueError("workload_fingerprint mismatch (immutable)")
         if self.treatment_fingerprint != tfp:
             raise ValueError("treatment_fingerprint mismatch (immutable)")
-        if self.policy_version != VERIFICATION_POLICY["version"] or \
-                self.policy_fingerprint != verification_policy_fingerprint():
+        # A record validates under the fixed policy it was written
+        # with (current, or a known prior policy awaiting ledger
+        # migration). Unknown policy versions never validate.
+        policy = _policy_for_version(self.policy_version)
+        if self.policy_fingerprint != verification_policy_fingerprint(policy):
             raise ValueError("verification policy version/fingerprint "
                              "mismatch (fixed policy, not candidate-set)")
-        if float(self.min_gain) != VERIFICATION_POLICY["min_gain"] or \
-                float(self.noise_margin) != VERIFICATION_POLICY["noise_margin"]:
+        if not _finite_number(self.min_gain) \
+                or not _finite_number(self.noise_margin) \
+                or float(self.min_gain) != policy["min_gain"] \
+                or float(self.noise_margin) != policy["noise_margin"]:
             raise ValueError("min_gain/noise_margin contradict fixed policy")
         efp = _evidence_fingerprint(wfp, tfp, self.logits,
                                     self.timing_samples, self.bench_rows,
-                                    plan=self.plan)
+                                    plan=self.plan, policy=policy)
         if self.evidence_fingerprint != efp:
             raise ValueError("evidence_fingerprint mismatch (immutable)")
         derived = _derive_outcome(
@@ -1862,7 +2305,7 @@ class VerifiedExperiment:
             gain_kind=self.gain_kind, effort=self.effort,
             workload=self.workload, treatment=self.treatment,
             logits=self.logits, timing_samples=self.timing_samples,
-            bench_rows=self.bench_rows, plan=self.plan)
+            bench_rows=self.bench_rows, plan=self.plan, policy=policy)
         if derived["decision"] != self.decision:
             raise ValueError(f"decision {self.decision!r} contradicts "
                              f"evidence-derived {derived['decision']!r}")
@@ -1898,8 +2341,8 @@ class VerifiedExperiment:
                 self.reference_logits_raw, self.candidate_logits_raw,
                 shape=meta["shape"], dtype=meta["dtype"],
                 byte_order=meta["byte_order"],
-                atol=VERIFICATION_POLICY["atol"],
-                rtol=VERIFICATION_POLICY["rtol"], require_argmax=True)
+                atol=policy["atol"], rtol=policy["rtol"],
+                require_argmax=True)
             for k in ("ok", "reason", "shape", "dtype", "byte_order",
                       "nbytes", "max_abs_err", "argmax_match", "argmax_rows",
                       "reference_sha256", "candidate_sha256",
@@ -2120,11 +2563,27 @@ class ExperimentLedger:
     recomputes the summary from raw bytes; replay/read-back recomputes
     again, so a substituted summary (or tampered artifact) cannot
     validate. A summary-only record commits only if its artifacts are
-    already in the store and recompute to that summary."""
+    already in the store and recompute to that summary.
+
+    Relational consistency is validated in bulk on every replay:
+    columns vs embedded record, canonical JSON exactness, duplicate
+    evidence, artifact-table hashes, measurement reservations (kept
+    experiments only; rejected experiments reserve nothing; baseline
+    measurement reuse with identical original record is legitimate),
+    and attempt-ID aliases from evidence dedup (a deduped attempt ID
+    is reserved forever and cannot be reused for different evidence).
+    Records written under a prior fixed policy are validated under
+    that policy, then migrated: re-derived under the current policy
+    and rewritten, so an old database replays instead of bricking."""
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._schema_migrated = False
         with self._connect() as con:
+            tables = {r[0] for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if "experiment_records" not in tables:
+                self._schema_migrated = True
             con.execute("""CREATE TABLE IF NOT EXISTS experiment_records (
                 attempt_id TEXT PRIMARY KEY,
                 canonical_json TEXT NOT NULL,
@@ -2137,21 +2596,39 @@ class ExperimentLedger:
                 ts REAL NOT NULL)""")
             cols = {r[1] for r in con.execute(
                 "PRAGMA table_info(experiment_records)")}
-            for col in ("state", "evidence_fingerprint"):
+            for col, decl in (("workload_fingerprint", "TEXT"),
+                              ("treatment_fingerprint", "TEXT"),
+                              ("state", "TEXT"),
+                              ("evidence_fingerprint", "TEXT")):
                 if col not in cols:
                     con.execute(f"ALTER TABLE experiment_records "
-                                f"ADD COLUMN {col} TEXT")
-            con.execute("""CREATE TABLE IF NOT EXISTS logits_artifacts (
-                sha256 TEXT PRIMARY KEY,
-                nbytes INTEGER NOT NULL,
-                data BLOB NOT NULL)""")
-            con.execute("""CREATE TABLE IF NOT EXISTS bench_artifacts (
-                sha256 TEXT PRIMARY KEY,
-                canonical_json TEXT NOT NULL)""")
-            con.execute("""CREATE TABLE IF NOT EXISTS measurement_ids (
-                measurement_id TEXT PRIMARY KEY,
-                evidence_fingerprint TEXT NOT NULL,
-                attempt_id TEXT NOT NULL)""")
+                                f"ADD COLUMN {col} {decl}")
+                    self._schema_migrated = True
+            for table, ddl in (
+                ("logits_artifacts", """CREATE TABLE IF NOT EXISTS
+                    logits_artifacts (sha256 TEXT PRIMARY KEY,
+                    nbytes INTEGER NOT NULL, data BLOB NOT NULL)"""),
+                ("bench_artifacts", """CREATE TABLE IF NOT EXISTS
+                    bench_artifacts (sha256 TEXT PRIMARY KEY,
+                    canonical_json TEXT NOT NULL)"""),
+                ("measurement_ids", """CREATE TABLE IF NOT EXISTS
+                    measurement_ids (measurement_id TEXT PRIMARY KEY,
+                    evidence_fingerprint TEXT NOT NULL,
+                    attempt_id TEXT NOT NULL,
+                    measurement_fingerprint TEXT)"""),
+                ("attempt_aliases", """CREATE TABLE IF NOT EXISTS
+                    attempt_aliases (attempt_id TEXT PRIMARY KEY,
+                    canonical_attempt_id TEXT NOT NULL,
+                    identity_json TEXT NOT NULL)""")):
+                if table not in tables:
+                    self._schema_migrated = True
+                con.execute(ddl)
+            mcols = {r[1] for r in con.execute(
+                "PRAGMA table_info(measurement_ids)")}
+            if "measurement_fingerprint" not in mcols:
+                con.execute("ALTER TABLE measurement_ids ADD COLUMN "
+                            "measurement_fingerprint TEXT")
+                self._schema_migrated = True
             con.commit()
 
     def _connect(self):
@@ -2159,6 +2636,16 @@ class ExperimentLedger:
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA synchronous=FULL")
         return con
+
+    @staticmethod
+    def _experiment_identity(rec) -> str:
+        """Evidence identity excluding attempt/ts/state: what a
+        deduped attempt ID is reserved for."""
+        d = rec.to_dict()
+        for k in ("ts", "state", "attempt_id"):
+            d.pop(k, None)
+        return json.dumps(d, sort_keys=True, separators=(",", ":"),
+                          allow_nan=False)
 
     def _load_artifacts(self, con, rec):
         """Fetch raw logits for rec from the store; verify hashes."""
@@ -2194,7 +2681,14 @@ class ExperimentLedger:
                 if stored is None:
                     raise ValueError(f"original bench artifact {arm} "
                                      f"{sha[:12]}... not in artifact store")
-                if json.loads(stored[0]) != record:
+                try:
+                    stored_rec = json.loads(
+                        stored[0],
+                        object_pairs_hook=_reject_duplicate_keys)
+                except Exception as e:
+                    raise ValueError(f"bench artifact {arm} corrupted "
+                                     f"(unparseable): {e}")
+                if stored_rec != record:
                     raise ValueError(f"bench artifact {arm} corrupted "
                                      "(stored original != embedded record)")
         raws = self._load_artifacts(con, rec)
@@ -2202,6 +2696,208 @@ class ExperimentLedger:
                        candidate_logits_raw=raws["candidate"])
         full.validate()
         return full
+
+    def _migrate_record(self, rec):
+        """Re-derive a prior-policy record under the current policy.
+        A keep that no longer meets strict evidence becomes a revert
+        with diagnostic gain only; nothing is grandfathered."""
+        derived = _derive_outcome(
+            candidate=rec.candidate, area=rec.area,
+            gain_kind=rec.gain_kind, effort=rec.effort,
+            workload=rec.workload, treatment=rec.treatment,
+            logits=rec.logits, timing_samples=rec.timing_samples,
+            bench_rows=rec.bench_rows, plan=rec.plan,
+            policy=VERIFICATION_POLICY)
+        return replace(
+            rec, decision=derived["decision"],
+            measured_gain=derived["measured_gain"],
+            diagnostic_gain=derived["diagnostic_gain"],
+            correctness_ok=derived["correctness_ok"],
+            reason=derived["reason"],
+            baseline_tok_s=derived["baseline_tok_s"],
+            candidate_tok_s=derived["candidate_tok_s"],
+            baseline_stddev=derived["baseline_stddev"],
+            candidate_stddev=derived["candidate_stddev"],
+            state=ExperimentState.COMMITTED,
+            policy_version=VERIFICATION_POLICY["version"],
+            policy_fingerprint=verification_policy_fingerprint(),
+            evidence_fingerprint=_evidence_fingerprint(
+                rec.workload_fingerprint, rec.treatment_fingerprint,
+                rec.logits, rec.timing_samples, rec.bench_rows,
+                plan=rec.plan, policy=VERIFICATION_POLICY),
+            min_gain=VERIFICATION_POLICY["min_gain"],
+            noise_margin=VERIFICATION_POLICY["noise_margin"])
+
+    def _expected_reservations(self, recs):
+        """measurement_id -> (measurement_fp, evidence_fp, attempt_id)
+        from KEPT experiments only, first reserver wins. Rejected
+        experiments reserve nothing."""
+        expected = {}
+        for rec in recs:
+            if rec.decision != "keep":
+                continue
+            for mid, mfp in _measurement_fingerprints(rec.bench_rows).items():
+                if mid in expected and expected[mid][0] != mfp:
+                    raise ValueError(
+                        f"measurement_id {mid!r} reserved for two "
+                        "different measurement records (relational)")
+                expected.setdefault(
+                    mid, (mfp, rec.evidence_fingerprint, rec.attempt_id))
+        return expected
+
+    def _load_all(self, con):
+        """Bulk replay with full relational consistency. Caller owns
+        the transaction (migration writes happen here). Returns
+        (records, aliases) with records committed + recomputed."""
+        rows = con.execute(
+            "SELECT attempt_id, canonical_json, workload_fingerprint,"
+            " treatment_fingerprint, decision, area, gain_kind,"
+            " measured_gain, ts, state, evidence_fingerprint"
+            " FROM experiment_records ORDER BY ts, attempt_id").fetchall()
+        recs, seen_evidence, migrated_any = [], {}, False
+        for row in rows:
+            (pk, canon, wfp, tfp, decision, area, gain_kind,
+             measured_gain, ts, state_col, efp_col) = row
+            try:
+                d = json.loads(canon,
+                               object_pairs_hook=_reject_duplicate_keys,
+                               parse_constant=lambda name: (_ for _ in ()).throw(
+                                   ValueError(f"non-finite literal {name}")))
+            except Exception as e:
+                raise ValueError(f"experiment record {pk!r} canonical_json "
+                                 f"unparseable/duplicate keys: {e}")
+            if isinstance(d, dict) and d.get("attempt_id") != pk:
+                raise ValueError("SQLite PK != embedded attempt_id")
+            if not isinstance(d, dict) or d.get("state") not in (
+                    "verified", "committed"):
+                continue  # legacy unverified row never teaches
+            rec = VerifiedExperiment.from_dict(d)
+            # columns must agree with the embedded record, exactly
+            col_expect = {
+                "workload_fingerprint": (wfp, rec.workload_fingerprint),
+                "treatment_fingerprint": (tfp, rec.treatment_fingerprint),
+                "decision": (decision, rec.decision),
+                "area": (area, rec.area),
+                "gain_kind": (gain_kind, rec.gain_kind),
+                "measured_gain": (measured_gain,
+                                  float(rec.measured_gain)
+                                  if rec.measured_gain is not None else None),
+                "ts": (ts, float(rec.ts)),
+                "evidence_fingerprint": (efp_col, rec.evidence_fingerprint),
+            }
+            for col, (got, want) in col_expect.items():
+                if got is None and col in ("workload_fingerprint",
+                                           "treatment_fingerprint",
+                                           "evidence_fingerprint"):
+                    continue  # pre-column schema; filled below
+                if got != want or (col in ("measured_gain", "ts")
+                                   and got is not None
+                                   and type(got) not in (int, float)):
+                    raise ValueError(
+                        f"SQLite column {col}={got!r} contradicts embedded "
+                        f"record {want!r} (relational consistency)")
+            if state_col is not None and state_col != d["state"] and not (
+                    state_col == "committed" and d["state"] == "verified"):
+                raise ValueError("SQLite state column contradicts embedded "
+                                 "record (relational consistency)")
+            if canon != rec.canonical_json():
+                raise ValueError("canonical_json is not the canonical form "
+                                 "of the embedded record (relational)")
+            if rec.evidence_fingerprint in seen_evidence:
+                raise ValueError(
+                    "duplicate evidence_fingerprint across canonical "
+                    "records (dedup must alias, not duplicate)")
+            seen_evidence[rec.evidence_fingerprint] = rec.attempt_id
+            full = self._recompute(con, rec)
+            if not _policy_is_current(_policy_for_version(rec.policy_version)):
+                full = self._migrate_record(full)
+                migrated_any = True
+                con.execute(
+                    "UPDATE experiment_records SET canonical_json=?,"
+                    " decision=?, measured_gain=?, state=?,"
+                    " evidence_fingerprint=?, workload_fingerprint=?,"
+                    " treatment_fingerprint=? WHERE attempt_id=?",
+                    (full.canonical_json(), full.decision,
+                     float(full.measured_gain)
+                     if full.measured_gain is not None else None,
+                     "committed", full.evidence_fingerprint,
+                     full.workload_fingerprint, full.treatment_fingerprint,
+                     full.attempt_id))
+            elif wfp is None or tfp is None or efp_col is None \
+                    or state_col is None:
+                con.execute(
+                    "UPDATE experiment_records SET workload_fingerprint=?,"
+                    " treatment_fingerprint=?, evidence_fingerprint=?,"
+                    " state=? WHERE attempt_id=?",
+                    (full.workload_fingerprint, full.treatment_fingerprint,
+                     full.evidence_fingerprint, d["state"], pk))
+            recs.append(full._with_state(ExperimentState.COMMITTED))
+        # artifact tables: every stored artifact hashes to its key
+        for sha, nbytes, data in con.execute(
+                "SELECT sha256, nbytes, data FROM logits_artifacts"):
+            if type(nbytes) is not int or nbytes != len(data) or \
+                    hashlib.sha256(bytes(data)).hexdigest() != sha:
+                raise ValueError("logits artifact table corrupted "
+                                 "(hash/size mismatch, relational)")
+        for sha, canon in con.execute(
+                "SELECT sha256, canonical_json FROM bench_artifacts"):
+            try:
+                rec_d = json.loads(canon,
+                                   object_pairs_hook=_reject_duplicate_keys)
+                digest = hashlib.sha256(json.dumps(
+                    _canonical(rec_d), sort_keys=True,
+                    separators=(",", ":")).encode()).hexdigest()
+            except Exception as e:
+                raise ValueError(f"bench artifact table corrupted: {e}")
+            if digest != sha or canon != json.dumps(rec_d, sort_keys=True):
+                raise ValueError("bench artifact table corrupted "
+                                 "(hash/canonical mismatch, relational)")
+        # attempt aliases: canonical exists, identity matches, alias
+        # is not itself a canonical attempt
+        by_id = {r.attempt_id: r for r in recs}
+        aliases = {}
+        for alias_id, canonical_id, identity in con.execute(
+                "SELECT attempt_id, canonical_attempt_id, identity_json"
+                " FROM attempt_aliases"):
+            if alias_id in by_id:
+                raise ValueError(f"attempt alias {alias_id!r} collides with "
+                                 "a canonical attempt (relational)")
+            canonical = by_id.get(canonical_id)
+            if canonical is None:
+                raise ValueError(f"attempt alias {alias_id!r} points at "
+                                 "missing canonical attempt (relational)")
+            want = self._experiment_identity(canonical)
+            if identity != want:
+                if migrated_any:
+                    con.execute("UPDATE attempt_aliases SET identity_json=?"
+                                " WHERE attempt_id=?", (want, alias_id))
+                else:
+                    raise ValueError(f"attempt alias {alias_id!r} identity "
+                                     "contradicts canonical record "
+                                     "(relational)")
+            aliases[alias_id] = canonical_id
+        # measurement reservations: exact relational match, rebuilt
+        # only on schema/policy migration
+        expected = self._expected_reservations(recs)
+        actual = {mid: (mfp, efp, aid) for mid, efp, aid, mfp in con.execute(
+            "SELECT measurement_id, evidence_fingerprint, attempt_id,"
+            " measurement_fingerprint FROM measurement_ids")}
+        if migrated_any or self._schema_migrated or \
+                any(v[0] is None for v in actual.values()):
+            con.execute("DELETE FROM measurement_ids")
+            for mid, (mfp, efp, aid) in expected.items():
+                con.execute(
+                    "INSERT INTO measurement_ids (measurement_id,"
+                    " evidence_fingerprint, attempt_id,"
+                    " measurement_fingerprint) VALUES (?,?,?,?)",
+                    (mid, efp, aid, mfp))
+            self._schema_migrated = False
+        elif actual != expected:
+            raise ValueError(
+                "measurement_ids table contradicts kept records "
+                f"(relational): stored {sorted(actual)} vs expected "
+                f"{sorted(expected)}")
+        return recs, aliases
 
     def append(self, verified) -> VerifiedExperiment:
         if not isinstance(verified, VerifiedExperiment):
@@ -2212,53 +2908,55 @@ class ExperimentLedger:
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
             try:
-                row = con.execute(
-                    "SELECT attempt_id, canonical_json FROM experiment_records "
-                    "WHERE attempt_id=?", (committed.attempt_id,)).fetchone()
-                if row is not None:
-                    existing = VerifiedExperiment.from_dict(json.loads(row[1]))
-                    if row[0] != existing.attempt_id:
-                        raise ValueError("SQLite PK != embedded attempt_id")
-                    # identical evidence, new attempt ID: learn once,
-                    # return the originally committed record
-                    pass
-                else:
-                    dup = con.execute(
-                        "SELECT attempt_id, canonical_json FROM "
-                        "experiment_records WHERE evidence_fingerprint=?",
-                        (committed.evidence_fingerprint,)).fetchone()
-                    if dup is not None:
-                        existing = VerifiedExperiment.from_dict(
-                            json.loads(dup[1]))
-                        if dup[0] != existing.attempt_id:
-                            raise ValueError("SQLite PK != embedded attempt_id")
-                        full = self._recompute(con, existing)
-                        con.commit()
-                        return full._with_state(ExperimentState.COMMITTED)
-                    # measurement ID global reuse for different evidence
-                    for arm in ("baseline", "candidate"):
-                        for m in _measurement_ids_of(
-                                _thaw(committed.bench_rows).get(arm)
-                                if isinstance(committed.bench_rows,
-                                              (dict, MappingProxyType))
-                                else {}):
-                            seen = con.execute(
-                                "SELECT evidence_fingerprint FROM "
-                                "measurement_ids WHERE measurement_id=?",
-                                (m,)).fetchone()
-                            if seen is not None and seen[0] != \
-                                    committed.evidence_fingerprint:
-                                raise ValueError(
-                                    f"measurement_id {m!r} already used "
-                                    "for different evidence (global reuse)")
-                if row is not None:
-                    if existing.identity_json() != committed.identity_json():
+                existing_recs, aliases = self._load_all(con)
+                by_id = {r.attempt_id: r for r in existing_recs}
+                identity = self._experiment_identity(committed)
+                # deduped attempt ID is reserved: same evidence returns
+                # the canonical record, different evidence is rejected
+                if committed.attempt_id in aliases:
+                    canonical = by_id[aliases[committed.attempt_id]]
+                    if self._experiment_identity(canonical) != identity:
+                        raise ValueError(
+                            f"attempt_id {committed.attempt_id!r} already "
+                            "deduped to a committed experiment with "
+                            "different evidence; attempt IDs are not reusable")
+                    con.commit()
+                    return canonical
+                if committed.attempt_id in by_id:
+                    existing = by_id[committed.attempt_id]
+                    if self._experiment_identity(existing) != identity:
                         raise ValueError(
                             f"attempt_id {committed.attempt_id!r} already "
                             "committed with different evidence")
-                    full = self._recompute(con, existing)
                     con.commit()
-                    return full._with_state(ExperimentState.COMMITTED)
+                    return existing
+                for existing in existing_recs:
+                    if existing.evidence_fingerprint == \
+                            committed.evidence_fingerprint:
+                        # identical evidence, new attempt ID: learn
+                        # once, reserve the new ID as an alias forever
+                        con.execute(
+                            "INSERT INTO attempt_aliases (attempt_id,"
+                            " canonical_attempt_id, identity_json)"
+                            " VALUES (?,?,?)",
+                            (committed.attempt_id, existing.attempt_id,
+                             identity))
+                        con.commit()
+                        return existing
+                # measurement reuse: kept experiments only reserve;
+                # reuse with identical original record (baseline
+                # reuse) is legitimate, same ID naming a different
+                # record is corrupt. Rejected experiments neither
+                # reserve nor are blocked by reservations.
+                if committed.decision == "keep":
+                    reserved = self._expected_reservations(existing_recs)
+                    for mid, mfp in _measurement_fingerprints(
+                            committed.bench_rows).items():
+                        if mid in reserved and reserved[mid][0] != mfp:
+                            raise ValueError(
+                                f"measurement_id {mid!r} already used for "
+                                "a different measurement record "
+                                "(global reuse)")
                 # store raw artifacts (or require them already stored)
                 if committed.reference_logits_raw is not None:
                     for raw in (committed.reference_logits_raw,
@@ -2267,7 +2965,6 @@ class ExperimentLedger:
                             "INSERT OR IGNORE INTO logits_artifacts "
                             "(sha256, nbytes, data) VALUES (?,?,?)",
                             (hashlib.sha256(raw).hexdigest(), len(raw), raw))
-                # store original bench artifacts content-addressed
                 for arm, hashes in _bench_artifact_hashes(
                         committed.bench_rows).items():
                     brow = _thaw(committed.bench_rows).get(arm) or {}
@@ -2276,8 +2973,11 @@ class ExperimentLedger:
                             "INSERT OR IGNORE INTO bench_artifacts "
                             "(sha256, canonical_json) VALUES (?,?)",
                             (sha, json.dumps(record, sort_keys=True)))
-                # recompute from the store before the record lands
                 full = self._recompute(con, committed)
+                if not _policy_is_current(
+                        _policy_for_version(full.policy_version)):
+                    full = self._migrate_record(full)
+                    committed = full
                 con.execute(
                     "INSERT INTO experiment_records (attempt_id, canonical_json,"
                     " workload_fingerprint, treatment_fingerprint, decision,"
@@ -2291,68 +2991,51 @@ class ExperimentLedger:
                      if committed.measured_gain is not None else None,
                      float(committed.ts), committed.state.value,
                      committed.evidence_fingerprint))
-                for arm in ("baseline", "candidate"):
-                    for m in _measurement_ids_of(
-                            _thaw(committed.bench_rows).get(arm)
-                            if isinstance(committed.bench_rows,
-                                          (dict, MappingProxyType))
-                            else {}):
+                if committed.decision == "keep":
+                    for mid, mfp in _measurement_fingerprints(
+                            committed.bench_rows).items():
                         con.execute(
                             "INSERT OR IGNORE INTO measurement_ids "
-                            "(measurement_id, evidence_fingerprint, attempt_id) "
-                            "VALUES (?,?,?)",
-                            (m, committed.evidence_fingerprint,
-                             committed.attempt_id))
+                            "(measurement_id, evidence_fingerprint, attempt_id,"
+                            " measurement_fingerprint) VALUES (?,?,?,?)",
+                            (mid, committed.evidence_fingerprint,
+                             committed.attempt_id, mfp))
                 con.commit()
             except BaseException:
                 con.rollback(); raise
         return full
 
     def get(self, attempt_id):
-        """Read back one committed record by attempt ID, recomputing
-        raw logits from the artifact store. None if absent."""
+        """Read back one committed record by attempt ID (aliases from
+        evidence dedup resolve to the canonical record), bulk-validated
+        and recomputed from raw artifacts. None if absent."""
         if not isinstance(attempt_id, str) or not attempt_id:
             raise ValueError("attempt_id required")
         with self._connect() as con:
-            row = con.execute("SELECT attempt_id, canonical_json, decision,"
-                              " area, gain_kind, evidence_fingerprint FROM "
-                              "experiment_records WHERE attempt_id=?",
-                              (attempt_id,)).fetchone()
-            if row is None:
-                return None
-            d = json.loads(row[1])
-            if isinstance(d, dict) and d.get("attempt_id") != row[0]:
-                raise ValueError("SQLite PK != embedded attempt_id")
-            if isinstance(d, dict) and (
-                    d.get("decision") != row[2] or d.get("area") != row[3]
-                    or d.get("gain_kind") != row[4]
-                    or d.get("evidence_fingerprint") != row[5]):
-                raise ValueError("SQLite columns contradict embedded record")
-            if not isinstance(d, dict) or d.get("state") not in (
-                    "verified", "committed"):
-                return None  # legacy unverified row never teaches
-            rec = VerifiedExperiment.from_dict(d)
-            return self._recompute(con, rec)._with_state(
-                ExperimentState.COMMITTED)
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                recs, aliases = self._load_all(con)
+                con.commit()
+            except BaseException:
+                con.rollback(); raise
+        by_id = {r.attempt_id: r for r in recs}
+        if attempt_id in by_id:
+            return by_id[attempt_id]
+        if attempt_id in aliases:
+            return by_id[aliases[attempt_id]]
+        return None
 
     def records(self) -> list:
-        """Committed records, each recomputed from raw artifacts."""
+        """Committed records, bulk relationally validated, each
+        recomputed from raw artifacts; prior-policy records migrated."""
         with self._connect() as con:
-            rows = con.execute("SELECT attempt_id, canonical_json FROM "
-                               "experiment_records ORDER BY ts, attempt_id"
-                               ).fetchall()
-            out = []
-            for pk, canon in rows:
-                d = json.loads(canon)
-                if isinstance(d, dict) and d.get("attempt_id") != pk:
-                    raise ValueError("SQLite PK != embedded attempt_id")
-                if not isinstance(d, dict) or d.get("state") not in (
-                        "verified", "committed"):
-                    continue
-                rec = VerifiedExperiment.from_dict(d)
-                out.append(self._recompute(con, rec)._with_state(
-                    ExperimentState.COMMITTED))
-            return out
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                recs, _aliases = self._load_all(con)
+                con.commit()
+            except BaseException:
+                con.rollback(); raise
+        return recs
 
     def __len__(self):
         return len(self.records())

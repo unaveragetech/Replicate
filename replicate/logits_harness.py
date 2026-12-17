@@ -8,7 +8,7 @@ ExperimentDraft -> ExperimentVerifier: decision/gain are derived from
 logits + timing samples, never asserted tok/s.
 """
 from __future__ import annotations
-import json, math, struct
+import json, math, os, struct
 from pathlib import Path
 from .gasgiant import ExperimentDraft, ExperimentVerifier
 
@@ -38,11 +38,13 @@ def _reshape(flat, shape):
     return [_reshape(flat[i * step:(i + 1) * step], shape[1:])
             for i in range(shape[0])]
 
-def _flatten_nested(v):
+def _flatten_nested(v, _depth=0):
+    if _depth > 8:
+        raise ValueError("logits nested too deeply")
     if isinstance(v, list):
         if not v:
             raise ValueError("empty logits")
-        parts = [_flatten_nested(x) for x in v]
+        parts = [_flatten_nested(x, _depth + 1) for x in v]
         shapes = {sh for _, sh in parts}
         if len(shapes) != 1:
             raise ValueError("ragged logits")
@@ -67,26 +69,56 @@ def load_logits(path, shape=None, dtype="f32", byte_order="little") -> list:
     _check_dtype_order(dtype, byte_order)
     if shape is not None:
         shape = _check_shape(shape)
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValueError(f"logits path invalid: {type(path).__name__}")
     p = Path(path)
     suffix_dtype = {".f16": "f16", ".f32": "f32", ".f64": "f64"}.get(
         p.suffix.lower())
     if suffix_dtype is not None and suffix_dtype != dtype:
         raise ValueError(f"file suffix {p.suffix} contradicts dtype {dtype!r}")
     if p.suffix.lower() == ".json":
+        def _no_dup(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    raise ValueError(f"duplicate JSON key {k!r}")
+                obj[k] = v
+            return obj
+        def _no_const(name):
+            raise ValueError(f"non-finite JSON literal {name}")
         try:
-            data = json.loads(p.read_text())
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+            data = json.loads(p.read_text(), object_pairs_hook=_no_dup,
+                              parse_constant=_no_const)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError,
+                ValueError) as e:
             raise ValueError(f"logits JSON unreadable: {e}") from e
         if isinstance(data, dict):
-            if data.get("dtype") is not None and data["dtype"] != dtype:
-                raise ValueError(f"declared dtype {data['dtype']!r} "
-                                 f"contradicts dtype {dtype!r}")
-            if data.get("byte_order") is not None and \
-                    data["byte_order"] != byte_order:
-                raise ValueError("declared byte_order contradicts argument")
-            declared = data.get("shape", shape)
+            unknown = set(data) - {"shape", "logits", "dtype", "byte_order"}
+            if unknown:
+                raise ValueError(f"unknown logits JSON fields: {sorted(unknown)}")
+            if data.get("dtype") is not None:
+                if not isinstance(data["dtype"], str) \
+                        or data["dtype"] not in _DTYPES:
+                    raise ValueError(f"declared dtype {data['dtype']!r} invalid")
+                if data["dtype"] != dtype:
+                    raise ValueError(f"declared dtype {data['dtype']!r} "
+                                     f"contradicts dtype {dtype!r}")
+            if data.get("byte_order") is not None:
+                if data["byte_order"] not in ("little", "big"):
+                    raise ValueError(
+                        f"declared byte_order {data['byte_order']!r} invalid")
+                if data["byte_order"] != byte_order:
+                    raise ValueError("declared byte_order contradicts argument")
+            declared = data.get("shape")
             if declared is not None:
                 declared = _check_shape(declared)
+                if shape is not None and declared != shape:
+                    raise ValueError(f"declared shape {declared} contradicts "
+                                     f"shape argument {shape}")
+            else:
+                declared = shape
+            if "logits" in data and not isinstance(data["logits"], list):
+                raise ValueError("logits must be a list")
             values = data.get("logits")
             if values is None:
                 raise ValueError("logits JSON dict must carry 'logits'")
@@ -131,6 +163,10 @@ def load_logits_binary(path, shape, dtype="f32", byte_order="little") -> bytes:
     """Load raw logits bytes after exact shape/size validation."""
     shape = _check_shape(shape)
     _check_dtype_order(dtype, byte_order)
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValueError(f"logits path invalid: {type(path).__name__}")
+    if Path(path).suffix.lower() == ".json":
+        raise ValueError("JSON logits are not raw binary; use load_logits")
     suffix_dtype = {".f16": "f16", ".f32": "f32", ".f64": "f64"}.get(
         Path(path).suffix.lower())
     if suffix_dtype is not None and suffix_dtype != dtype:

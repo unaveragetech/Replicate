@@ -60,6 +60,53 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 7 — expert round-6 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 6: 339/339 bundled, prior adversarial 150/209, new
+adversarial 5/27. Verification policy bumped to
+`gas-giant-verification/7`.
+
+- Strict all-record verification: every original bench record is
+  individually parsed (`parse_llama_bench(strict=True)`); a malformed
+  original can no longer be discarded while the rest keeps. Each
+  execution carries its own per-execution measurement identity
+  (empty/malformed/missing ID or no complete samples is not
+  evidence) and summary IDs must equal the per-execution IDs.
+- `ExperimentPlan` enforces EVERY declared treatment value (flags,
+  backend, kernel, build identity...) against treatment + bench
+  originals; permitted fields must be treatment fields, no
+  duplicates; declared `logits_coverage_rows` must be covered by
+  the correctness evidence rows.
+- Rejected experiments reserve no measurement IDs. Normalized
+  measurement identity (1 == " 001 ") is separate from experiment
+  identity: baseline reuse across experiments is legitimate iff the
+  ID still names the identical original record (measurement
+  fingerprint); same ID naming a different record rejects.
+- Unknown/catalogue-mismatched candidates have no ranking effect:
+  attempt remembered, area statistics unmoved.
+- Evidence dedup reserves the deduped attempt ID as an alias
+  forever; reusing it for different evidence rejects, `get` resolves
+  the alias to the canonical record.
+- SQLite bulk replay relational consistency: columns vs embedded
+  record, canonical JSON exactness, duplicate evidence, artifact
+  table hashes, measurement reservations exact (kept only), alias
+  identity — any tamper raises on replay.
+- Policy migration: prior-policy (/5, /6) ledgers validate under
+  their own fixed policy, then re-derive under /7 and rewrite on
+  replay (a keep failing strict evidence downgrades to revert with
+  diagnostic gain); unknown policies never validate. Old DBs replay
+  instead of bricking.
+- Parser/loader remaining types: samples_complete honesty (False =
+  partial, True with no samples contradicts, non-bool poisons),
+  avg_ns/stddev_ns cross-checked against ts evidence even without
+  samples_ns, malformed measurement identity poisons the row;
+  loader rejects duplicate JSON keys, unknown fields, non-finite
+  literals, shape-argument contradictions, invalid declared
+  dtype/byte_order, JSON-as-binary.
+
+80 new round-7 tests. Full suite: 419 passed.
+
 ## Round 6 — expert round-5 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.
