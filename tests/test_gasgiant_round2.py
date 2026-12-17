@@ -97,14 +97,14 @@ def test_parser_nan_stddev_literal():
 
 # ---- brain: negative-penalty monotonic, canonical dedup, isolation
 def _cand(gain):
-    return Candidate("x", "build", "t", "m", gain, 0.1, 0.5, "v")
+    return Candidate("build-flags", "build", "t", "m", gain, 0.1, 0.15, "v")
 
 def test_negative_posterior_failure_penalty_monotonic(tmp_path):
     scores = []
     for fails in range(4):
         brain = GasGiantBrain(tmp_path / f"l{fails}.jsonl")
         for i in range(fails):
-            submit(brain, _cand(-0.5), gain=-0.5, note=str(i))
+            submit(brain, _cand(-0.5), gain=-0.5 - i * 0.01, note=str(i))
         # keep now requires a positive measured gain (round 3 shared
         # admissible domain); small positive keep, posterior stays low
         submit(brain, _cand(-0.5), gain=0.01, note="keep")

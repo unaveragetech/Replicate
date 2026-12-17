@@ -60,6 +60,46 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 6 — expert round-5 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 5: 288/288 bundled, prior adversarial 126/178, new
+adversarial 7/31, round-4 criticals fixed.
+
+- Global measurement identity: identical evidence under a new
+  attempt ID learns once (ledger returns the original commit; brain
+  dedups by evidence fingerprint + measurement IDs on replay); a
+  measurement ID reused for different evidence rejects globally
+  (`measurement_ids` table).
+- Benchmark performance recomputed from content-addressed original
+  llama-bench records (`bench_artifacts`, SHA-256 keyed, hashes in
+  the record): summary samples/tok-s/reps/treatment/measurement IDs
+  contradicting the originals revert; declared rows must equal
+  actual records; per-arm model SHA-256 and measurement IDs required.
+- `ExperimentPlan`: workload vs permitted-treatment descriptor
+  declared up front. Build commit/number/type, backend(s), cpu/gpu
+  info and executable SHA are treatment identity — baseline and
+  candidate builds differ there while sharing one workload
+  fingerprint; treatment fields inside a workload reject.
+- Treatment executable/build identity required per arm and must
+  match each arm's bench treatment. Unknown candidates and
+  audit-only catalogue candidates cannot keep.
+- SQLite primary key must equal the embedded attempt ID (columns
+  must agree with the embedded record) on get/records/append.
+- Verification policy `gas-giant-verification/6` is immutable
+  (`MappingProxyType`; in-process mutation raises TypeError).
+- Parser: alias contradictions (tok_s/samples/threads/model/sha256/
+  ctx/batch/ubatch) poison the row; `cpu_strict` (bool) and `poll`
+  (int) are workload identity; malformed/contradictory
+  `samples_ns`/`avg_ns`/`stddev_ns` reject, valid ns evidence derives
+  samples_ts; flash_attn accepts upstream int enum or bool.
+- Loader: shape/dtype/byte-order/malformed-JSON/huge-int errors all
+  normalized to ValueError.
+- Comparator: tolerance bound computed in Decimal — float overflow
+  to inf can never silently admit a huge error.
+
+51 new round-6 tests. Full suite: 339 passed.
+
 ## Round 5 — expert round-4 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.

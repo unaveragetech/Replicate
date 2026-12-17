@@ -202,12 +202,13 @@ def test_tiny_gguf_roundtrip(tmp_path):
         build_gguf_bytes({**spec, "n_embd": 250})
 
 def test_logits_harness(tmp_path):
-    from gasgiant_helpers import bench_rows
+    from gasgiant_helpers import bench_rows, treatment_for
+    from replicate.gasgiant import CATALOGUE
     samples = {"baseline": [100.0, 100.0, 100.0],
                "candidate": [110.0, 110.0, 110.0]}
     base = dict(candidate="build-flags", area="build", attempt_id="h1",
                 workload=dict(HW),
-                treatment={"candidate": "build-flags", "area": "build"},
+                treatment=treatment_for(CATALOGUE[0]),
                 reference_logits=REF, candidate_logits=REF,
                 logits_shape=(1, 2), timing_samples=samples,
                 bench_rows=bench_rows(HW, samples))

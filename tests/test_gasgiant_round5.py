@@ -105,7 +105,7 @@ def test_artifact_tamper_and_missing_rejected(tmp_path):
     ledger.append(v)
     again = ledger.append(VerifiedExperiment.from_dict(
         verify_experiment(draft(C, gain=0.2, attempt_id="art3")).to_dict()))
-    assert again.attempt_id == "art3"  # same raw logits, already stored
+    assert again.attempt_id == "art2"  # identical evidence deduped globally (round 6)
 
 def test_export_embeds_raw_and_reimports(tmp_path):
     brain = GasGiantBrain(tmp_path / "b.db")
@@ -132,7 +132,7 @@ def test_candidate_cannot_loosen_policy(kw):
 
 def test_policy_in_fingerprint_and_record():
     v = verify_experiment(draft(C, gain=0.2))
-    assert v.policy_version == "gas-giant-verification/5"
+    assert v.policy_version == "gas-giant-verification/6"
     assert v.policy_fingerprint == verification_policy_fingerprint()
     d = v.to_dict(include_raw=True)
     d["policy_fingerprint"] = "0" * 64
@@ -203,8 +203,13 @@ def test_parser_partial_samples_honest():
 def test_parser_identity_fields_in_fingerprint(field, vals):
     rows = parse_llama_bench(json.dumps([_row(**{field: vals[0]}),
                                          _row(**{field: vals[1]})]))
-    assert len(rows) == 2  # different workloads, never grouped
-    assert rows[0]["workload_fingerprint"] != rows[1]["workload_fingerprint"]
+    assert len(rows) == 2  # never grouped
+    if field in ("build_commit", "build_number", "backends"):
+        # treatment identity: same workload, different treatment
+        assert rows[0]["workload_fingerprint"] == rows[1]["workload_fingerprint"]
+        assert rows[0]["treatment_fingerprint"] != rows[1]["treatment_fingerprint"]
+    else:
+        assert rows[0]["workload_fingerprint"] != rows[1]["workload_fingerprint"]
 
 def test_parser_duplicate_measurement_ids_dropped():
     rows = parse_llama_bench(json.dumps([

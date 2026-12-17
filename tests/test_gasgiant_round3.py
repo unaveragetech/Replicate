@@ -214,7 +214,7 @@ def test_parser_duplicate_keys_reject():
 
 @pytest.mark.parametrize("bad", [
     {"n_prompt": 0, "n_gen": 0}, {"flash_attn": "on"},
-    {"flash_attn": 1}, {"use_mmap": 0}, {"seed": 1.5},
+    {"use_mmap": 0}, {"seed": 1.5},
     {"n_depth": -1}, {"reps": 0}, {"model_sha256": "zz"},
     {"samples_ts": []}, {"samples_ts": [100.0, -1.0]},
     {"n_batch": 0}, {"n_threads": 0},
