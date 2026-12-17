@@ -17,10 +17,49 @@ def _f16(v):
 def _round_away(v):
     return math.floor(v + 0.5) if v >= 0 else math.ceil(v - 0.5)
 
+def _seq(vals, name):
+    if isinstance(vals, (str, bytes)) and name != "packed":
+        raise ValueError(f"{name} must be a sequence of numbers, not {type(vals).__name__}")
+    try:
+        return list(vals)
+    except TypeError:
+        raise ValueError(f"{name} must be a sequence") from None
+
 def _check_finite(vals, name):
     for v in vals:
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
-            raise ValueError(f'{name} contains non-finite/non-numeric value {v!r}')
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f'{name} contains non-numeric value {v!r}')
+        try:
+            ok = math.isfinite(float(v))
+        except OverflowError:
+            ok = False
+        if not ok:
+            raise ValueError(f'{name} contains non-finite value {v!r}')
+
+def _check_int_range(vals, name, lo, hi):
+    for v in vals:
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+            raise ValueError(f"{name} value out of range [{lo},{hi}]: {v!r}")
+
+def _validate_dequant_q8(scales, quants):
+    scales, quants = _seq(scales, "scales"), _seq(quants, "quants")
+    if len(quants) != len(scales) * 32:
+        raise ValueError(f"quants length {len(quants)} != scales*32 {len(scales)*32}")
+    _check_finite(scales, "scales")
+    _check_int_range(quants, "quants", -128, 127)  # int8 storage
+    return scales, quants
+
+def _validate_dequant_q4(scales, packed):
+    scales = _seq(scales, "scales")
+    if isinstance(packed, (bytes, bytearray)):
+        packed = list(packed)
+    else:
+        packed = _seq(packed, "packed")
+    if len(packed) != len(scales) * 16:
+        raise ValueError(f"packed length {len(packed)} != scales*16 {len(scales)*16}")
+    _check_finite(scales, "scales")
+    _check_int_range(packed, "packed", 0, 255)
+    return scales, packed
 
 # ---- reference (pure Python, the upstream-truth stand-in) ----
 def rmsnorm_ref(x, w, eps=1e-5):
@@ -43,33 +82,31 @@ def rope_ref(x, pos, theta=10000.0):
     return out
 
 def dequant_q8_0_ref(scales, quants):
-    """Q8_0: blocks of 32 int8 quants, one f16 scale per block (here float)."""
-    if len(quants) != len(scales) * 32:
-        raise ValueError(f"quants length {len(quants)} != scales*32 {len(scales)*32}")
-    _check_finite(scales, "scales")
+    """Q8_0 upstream semantics, explicit f32: stored scale is f16,
+    widened to f32; value = f32(quant * scale_f32). Inputs validated:
+    quants must be int8 ints (no bool/float/str/out-of-range)."""
+    scales, quants = _validate_dequant_q8(scales, quants)
     out = []
     for b, scale in enumerate(scales):
+        scale_f32 = _f32(_f16(scale))
         base = b * 32
         for i in range(32):
-            out.append(quants[base + i] * scale)
+            out.append(_f32(quants[base + i] * scale_f32))
     return out
 
 def dequant_q4_0_ref(scales, packed):
-    """Q4_0: blocks of 32, nibbles packed low/high, value=(nibble-8)*scale."""
-    if len(packed) != len(scales) * 16:
-        raise ValueError(f"packed length {len(packed)} != scales*16 {len(scales)*16}")
-    _check_finite(scales, "scales")
-    for byte in packed:
-        if isinstance(byte, bool) or not isinstance(byte, int) or not 0 <= byte <= 255:
-            raise ValueError(f"packed byte out of range: {byte!r}")
+    """Q4_0: blocks of 32, nibbles packed low/high,
+    value = f32((nibble-8) * f32(f16(scale))). Packed bytes validated."""
+    scales, packed = _validate_dequant_q4(scales, packed)
     out = []
     for b, scale in enumerate(scales):
+        scale = _f32(_f16(scale))
         base = b * 16
         lo = [0.0] * 16; hi = [0.0] * 16
         for i in range(16):
             byte = packed[base + i]
-            lo[i] = ((byte & 0x0F) - 8) * scale
-            hi[i] = ((byte >> 4) - 8) * scale
+            lo[i] = _f32(((byte & 0x0F) - 8) * scale)
+            hi[i] = _f32(((byte >> 4) - 8) * scale)
         out.extend(lo); out.extend(hi)
     return out
 
@@ -83,6 +120,7 @@ def quantize_q8_0_ref(x):
     roundf, not Python banker's rounding. Stored scale is the f16
     value upstream writes into the block. Trailing elements that do
     not fill a 32-block are an error, never silently dropped."""
+    x = _seq(x, "x")
     if len(x) % 32:
         raise ValueError(f"length {len(x)} is not a multiple of 32 (trailing elements)")
     _check_finite(x, "x")
@@ -135,8 +173,17 @@ def copperhead_kernels(engine="auto", optimize=None):
         for i in range(len(x)):
             v = x[i]; out[i] = v / (1.0 + 2.718281828459045 ** (-v))
         return out
+    def dequant_q8_0_checked(scales, quants):
+        """Explicit-f32 Q8_0: scale rounded through f16->f32 before the
+        kernel; int8 * f16-scale product is exact in f64, then each
+        output is rounded to f32 — identical to upstream f32 multiply.
+        Still a rejected llama.cpp candidate (list kernel loses to
+        NumPy/ggml, see gasgiant.REJECTED); correctness twin only."""
+        scales, quants = _validate_dequant_q8(scales, quants)
+        scales = [_f32(_f16(v)) for v in scales]
+        return [_f32(v) for v in dequant_q8_0(scales, quants)]
     return {"rmsnorm": rmsnorm, "softmax": softmax,
-            "dequant_q8_0": dequant_q8_0, "silu": silu}
+            "dequant_q8_0": dequant_q8_0_checked, "silu": silu}
 
 def copperhead_tooling_kernels():
     """Tooling kernels where Copperhead measured wins vs pure Python
@@ -174,14 +221,11 @@ def copperhead_tooling_kernels():
                 quants[b * 32 + i] = q
         return quants
     def dequant_q4_0(scales, packed):
-        if len(packed) != len(scales) * 16:
-            raise ValueError(f"packed length {len(packed)} != scales*16 {len(scales)*16}")
-        _check_finite(scales, "scales")
-        for byte in packed:
-            if isinstance(byte, bool) or not isinstance(byte, int) or not 0 <= byte <= 255:
-                raise ValueError(f"packed byte out of range: {byte!r}")
-        return _dequant_q4_0(list(scales), list(packed))
+        scales, packed = _validate_dequant_q4(scales, packed)
+        scales = [_f32(_f16(v)) for v in scales]  # explicit f32 scale
+        return [_f32(v) for v in _dequant_q4_0(scales, packed)]
     def quantize_q8_0(x):
+        x = _seq(x, "x")
         if len(x) % 32:
             raise ValueError(f"length {len(x)} is not a multiple of 32 (trailing elements)")
         _check_finite(x, "x")

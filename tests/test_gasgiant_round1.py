@@ -42,8 +42,10 @@ def test_compare_logits_argmax_policy():
     {"min_gain": 2}, {"noise_margin": -1}, {"noise_margin": INF},
 ])
 def test_decide_rejects_malformed(kw):
+    w = {"model": "tiny", "n_gen": 64}
     base = {"correctness_ok": True, "baseline_tok_s": 100.0,
-            "candidate_tok_s": 200.0}
+            "candidate_tok_s": 200.0, "baseline_workload": w,
+            "candidate_workload": dict(w)}
     assert decide(**{**base, **kw})["decision"] == "revert"
 
 def test_decide_workload_and_noise():
@@ -55,9 +57,11 @@ def test_decide_workload_and_noise():
                   baseline_workload=w)["decision"] == "revert"
     # +2% gain inside noise margin / stddev -> revert
     assert decide(correctness_ok=True, baseline_tok_s=100, candidate_tok_s=102,
-                  noise_margin=0.02)["decision"] == "revert"
+                  noise_margin=0.02, baseline_workload=w,
+                  candidate_workload=w)["decision"] == "revert"
     assert decide(correctness_ok=True, baseline_tok_s=100, candidate_tok_s=102,
-                  baseline_stddev=2.0, candidate_stddev=2.0
+                  baseline_stddev=2.0, candidate_stddev=2.0,
+                  baseline_workload=w, candidate_workload=w
                   )["decision"] == "revert"
     assert decide(correctness_ok=True, baseline_tok_s=100, candidate_tok_s=120,
                   baseline_workload=w, candidate_workload=dict(w)
@@ -69,7 +73,7 @@ def test_brain_attempts_and_gain_kinds(tmp_path):
     c = CATALOGUE[0]
     brain.record(c, decision="revert", measured_gain=-0.1)
     brain.record(c, decision="keep", measured_gain=0.2)
-    assert brain.area_attempts[c.area] == 2
+    assert brain.area_attempts[(c.area, c.gain_kind)] == 2
     assert brain.fail_rate(c.area) == 0.5
     # tooling gain must not pollute tok/s posterior
     tooling = [x for x in CATALOGUE if x.gain_kind == "tooling_wall_time"][0]
@@ -89,7 +93,7 @@ def test_brain_corrupt_ledger(tmp_path):
         ' "measured_gain": NaN}', good, good,  # duplicate counted once
         '{"area": null, "decision": "keep"}', ""]))
     brain = GasGiantBrain(path)
-    assert brain.area_attempts == {"build": 1}
+    assert brain.area_attempts == {("build", "end_to_end_tok_s"): 1}
     assert brain.fail_rate("build") == 1.0
     assert 0.0 <= brain.fail_rate("nope") <= 1.0
 
@@ -123,6 +127,7 @@ def test_parse_llama_bench_robust():
 # ---- bundle robustness + manifest coverage
 def test_bundle_strict_and_manifest_covers_all(tmp_path):
     src = tmp_path / "src"; src.mkdir(); (src / "a.txt").write_text("hi")
+    (src / "test_a.py").write_text("def test_a(): pass")
     out = tmp_path / "b.zip"
     m = build_bundle(out, round_no=1, include=[src],
                      benchmarks={"tok_s": 1.0}, notes="n")

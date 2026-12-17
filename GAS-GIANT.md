@@ -60,6 +60,35 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 2 — expert round-1 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 1: 70/70 bundled, round-0 adversarial 24/24, new
+adversarial 5/33 — gate hardening round:
+
+- `compare_logits`: argmax is per-row (last axis), scalar logits
+  rejected, huge ints and derived-error overflow fail closed.
+- `decide`: workload descriptors required on both sides and
+  canonically identical (True != 1); derived gain/noise/threshold
+  must be finite — overflow reverts, never keeps.
+- `parse_llama_bench`: full workload fingerprint (batch/ubatch,
+  threads, KV types, model); malformed fields dropped without
+  crashing; NaN/invalid stddev drops the row.
+- Decision model: additive failure penalty (monotonic even with a
+  negative posterior), attempts/failures/gains isolated by gain
+  kind, canonical ledger dedup, single-write fsync appends, notes
+  and gain magnitude validated.
+- Bundle: reserved names (a second MANIFEST.json anywhere) and
+  missing test files raise.
+- GGUF: spec dtype is f32 (what the writer emits; f16 spec
+  rejected), every tensor offset 32-aligned, header parser
+  bounds-checks truncation/counts/strings/offsets.
+- Dequant: int8/byte range and type validation everywhere;
+  Copperhead Q8/Q4 kernels explicit-f32 (f16 scale widened, f32
+  outputs) and remain rejected llama.cpp candidates vs NumPy/ggml.
+
+140 tests pass (70 prior + 70 new adversarial).
+
 ## Round 1 prep — expert Revise fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; nothing was built or

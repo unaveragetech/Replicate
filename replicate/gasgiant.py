@@ -17,7 +17,7 @@ locally with random weights (see ``synthetic_model_spec``); a real
 model is never required to verify kernels or measure tok/s.
 """
 from __future__ import annotations
-import hashlib, json, math, time, zipfile
+import hashlib, json, math, os, time, zipfile
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
@@ -99,75 +99,162 @@ def _is_number(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 def _finite_number(v):
-    return _is_number(v) and math.isfinite(float(v))
+    if not _is_number(v):
+        return False
+    try:
+        return math.isfinite(float(v))
+    except (OverflowError, ValueError):
+        return False  # huge ints are not finite floats; never crash
+
+def _canonical(v):
+    """Type-tagged canonical form: 1, 1.0 and True are distinct, dict
+    key order is irrelevant, huge ints / NaN / inf are rejected."""
+    if v is None or isinstance(v, (str, bool)):
+        return [type(v).__name__, v]
+    if isinstance(v, int):
+        if abs(v) > 2**63:
+            raise ValueError("integer out of canonical range")
+        return ["int", v]
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            raise ValueError("non-finite float")
+        return ["float", repr(v)]
+    if isinstance(v, (list, tuple)):
+        return ["list", [_canonical(x) for x in v]]
+    if isinstance(v, dict):
+        items = []
+        for k, val in v.items():
+            if not isinstance(k, str) or not k:
+                raise ValueError("descriptor keys must be non-empty strings")
+            items.append([k, _canonical(val)])
+        return ["dict", sorted(items)]
+    raise ValueError(f"unsupported descriptor value type {type(v).__name__}")
+
+def _workload_fingerprint(w):
+    if not isinstance(w, dict) or not w:
+        raise ValueError("workload descriptor must be a non-empty dict")
+    return json.dumps(_canonical(w), sort_keys=True, separators=(",", ":"))
 
 # ---------------------------------------------------------------- decision model
 class GasGiantBrain:
     """Tiny online bandit over candidate areas. Prior from the catalogue,
     posterior from ledger outcomes. One dot product, no download.
 
-    Attempts are tracked explicitly and fail_rate is bounded to [0, 1]
-    even if the ledger is corrupt. Gains are kept separate by kind
-    (end-to-end tok/s vs tooling wall time vs kernel speedup): a tooling
-    win must never inflate a tok/s prior."""
+    Attempts/failures/gains are keyed by (area, gain_kind): a tooling
+    outcome must never move a tok/s prior, in either direction. The
+    failure penalty is additive, so it is monotonic even when the
+    posterior gain is negative (a multiplicative penalty would reward
+    failures there). Ledger lines are deduplicated canonically (key
+    order / spacing / 1 vs 1.0 do not create new evidence) and appends
+    are single O_APPEND writes with fsync."""
+    MAX_GAIN = 100.0  # fraction; beyond this is corrupt, not evidence
     def __init__(self, ledger_path=None):
         self.ledger_path = Path(ledger_path) if ledger_path else \
             Path.home() / ".cache" / "replicate" / "gas-giant-ledger.jsonl"
         self.area_gain = {}     # (area, gain_kind) -> [sum_gain, n]
-        self.area_fail = {}     # area -> failures
-        self.area_attempts = {} # area -> attempts (bounded denominator)
-        self._seen_lines = set()
+        self.area_fail = {}     # (area, gain_kind) -> failures
+        self.area_attempts = {} # (area, gain_kind) -> attempts
+        self._seen = set()      # canonical ledger records
         self._replay()
     def _valid_record(self, rec):
         if not isinstance(rec, dict): return False
         if rec.get("decision") not in ("keep", "revert"): return False
         if not isinstance(rec.get("area"), str) or not rec["area"]: return False
         gain = rec.get("measured_gain")
-        if gain is not None and not _finite_number(gain): return False
+        if gain is not None and (not _finite_number(gain)
+                                 or abs(float(gain)) > self.MAX_GAIN):
+            return False
         kind = rec.get("gain_kind", "end_to_end_tok_s")
         if not isinstance(kind, str) or not kind: return False
+        note = rec.get("note", "")
+        if not isinstance(note, str): return False
+        cand = rec.get("candidate")
+        if cand is not None and (not isinstance(cand, str) or not cand):
+            return False
+        ts = rec.get("ts")
+        if ts is not None and not _finite_number(ts): return False
         return True
+    @staticmethod
+    def _canonical_record(rec):
+        norm = dict(rec)
+        if norm.get("measured_gain") is not None:
+            norm["measured_gain"] = float(norm["measured_gain"])
+        if norm.get("ts") is not None:
+            norm["ts"] = float(norm["ts"])
+        norm.setdefault("gain_kind", "end_to_end_tok_s")
+        norm.setdefault("note", "")
+        return json.dumps(norm, sort_keys=True, separators=(",", ":"),
+                          allow_nan=False)
     def _replay(self):
         if not self.ledger_path.exists(): return
         for line in self.ledger_path.read_text(errors="replace").splitlines():
             line = line.strip()
-            if not line or line in self._seen_lines: continue  # duplicates once
-            self._seen_lines.add(line)
+            if not line: continue
             try: rec = json.loads(line)
             except Exception: continue
-            if self._valid_record(rec):
-                self._observe(rec, persist=False)
+            if not self._valid_record(rec): continue
+            try: canon = self._canonical_record(rec)
+            except Exception: continue
+            if canon in self._seen: continue
+            self._seen.add(canon)
+            self._observe(rec, persist=False)
     def _observe(self, rec, persist=True):
         if not self._valid_record(rec):
             raise ValueError(f"invalid ledger record: {rec!r}")
+        canon = self._canonical_record(rec)
+        if persist and canon in self._seen:
+            return False  # duplicate evidence counts once, even live
         area = rec["area"]; kind = rec.get("gain_kind", "end_to_end_tok_s")
-        self.area_attempts[area] = self.area_attempts.get(area, 0) + 1
+        key = (area, kind)
+        self.area_attempts[key] = self.area_attempts.get(key, 0) + 1
         gain = rec.get("measured_gain")
         if gain is not None:
-            key = (area, kind)
             s_, n = self.area_gain.get(key, [0.0, 0])
-            self.area_gain[key] = [s_ + float(gain), n + 1]
+            total = s_ + float(gain)
+            if not math.isfinite(total):
+                raise ValueError("derived gain sum is not finite")
+            self.area_gain[key] = [total, n + 1]
         if rec["decision"] == "revert":
-            self.area_fail[area] = self.area_fail.get(area, 0) + 1
+            self.area_fail[key] = self.area_fail.get(key, 0) + 1
+        self._seen.add(canon)
         if persist:
             self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            line = json.dumps(rec, allow_nan=False)
-            with self.ledger_path.open("a") as f:
-                f.write(line + "\n")
-            self._seen_lines.add(line)
-    def fail_rate(self, area) -> float:
-        attempts = self.area_attempts.get(area, 0)
+            data = (canon + "\n").encode()
+            fd = os.open(self.ledger_path,
+                         os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                written = os.write(fd, data)  # one append write
+                if written != len(data):
+                    raise OSError("short ledger write")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return True
+    def fail_rate(self, area, gain_kind="end_to_end_tok_s") -> float:
+        key = (area, gain_kind)
+        attempts = self.area_attempts.get(key, 0)
         if attempts <= 0: return 0.0
-        return min(1.0, max(0.0, self.area_fail.get(area, 0) / attempts))
+        return min(1.0, max(0.0, self.area_fail.get(key, 0) / attempts))
     def score(self, c: Candidate) -> float:
+        if not (_finite_number(c.expected_gain) and _finite_number(c.risk)
+                and _finite_number(c.effort)):
+            raise ValueError(f"candidate {c.id} has non-finite priors")
         s_, n = self.area_gain.get((c.area, c.gain_kind), [0.0, 0])
-        posterior = (s_ + 2 * c.expected_gain) / (n + 2)   # prior = 2 pseudo-obs
-        return posterior * (1 - c.risk) * (1 - 0.5 * self.fail_rate(c.area)) / (0.2 + c.effort)
+        posterior = (s_ + 2 * float(c.expected_gain)) / (n + 2)
+        if not math.isfinite(posterior):
+            raise ValueError("derived posterior gain is not finite")
+        denom = 0.2 + float(c.effort)
+        # Additive failure penalty: strictly decreasing in fail_rate for
+        # positive, zero and negative posteriors alike.
+        return (posterior * (1 - float(c.risk)) / denom
+                - 0.05 * self.fail_rate(c.area, c.gain_kind) / denom)
     def rank(self, candidates=CATALOGUE):
         return sorted(((self.score(c), c) for c in candidates),
                       key=lambda t: t[0], reverse=True)
     def record(self, candidate: Candidate, *, decision: str,
                measured_gain=None, note=""):
+        if not isinstance(note, str):
+            raise ValueError("note must be a string")
         rec = {"ts": time.time(), "candidate": candidate.id, "area": candidate.area,
                "decision": decision, "measured_gain": measured_gain,
                "gain_kind": candidate.gain_kind, "note": note}
@@ -182,9 +269,11 @@ def decide(*, correctness_ok, baseline_tok_s, candidate_tok_s,
     """Keep/revert gate. Correctness is a hard veto; then measured gain
     on an identical workload, above threshold + noise margin.
 
-    Strict validation: correctness must be a genuine bool, throughputs
-    finite positive numbers, thresholds finite and sane. Anything else
-    reverts — a malformed measurement is not evidence."""
+    Workload descriptors are REQUIRED on both sides (non-empty dicts,
+    canonically identical): tok/s without a proven identical workload
+    is not evidence. Derived quantities (gain ratio, relative noise,
+    required threshold) must be finite — overflow reverts, never keeps.
+    Huge ints and other malformed measurements revert, never crash."""
     def revert(reason, gain=None):
         return {"decision": "revert", "reason": reason, "measured_gain": gain}
     if type(correctness_ok) is not bool:
@@ -199,9 +288,12 @@ def decide(*, correctness_ok, baseline_tok_s, candidate_tok_s,
         return revert("min_gain must be finite and within [0, 1]")
     if not _finite_number(noise_margin) or not (0.0 <= float(noise_margin) <= 1.0):
         return revert("noise_margin must be finite and within [0, 1]")
-    if (baseline_workload is None) != (candidate_workload is None):
-        return revert("workload missing for one side; identical workload unproven")
-    if baseline_workload is not None and baseline_workload != candidate_workload:
+    try:
+        base_fp = _workload_fingerprint(baseline_workload)
+        cand_fp = _workload_fingerprint(candidate_workload)
+    except (ValueError, TypeError) as e:
+        return revert(f"workload descriptor required/invalid: {e}")
+    if base_fp != cand_fp:
         return revert("workloads differ; tok/s not comparable")
     noise = float(noise_margin)
     for name, sd, mean in (("baseline_stddev", baseline_stddev, baseline_tok_s),
@@ -209,9 +301,18 @@ def decide(*, correctness_ok, baseline_tok_s, candidate_tok_s,
         if sd is not None:
             if not _finite_number(sd) or float(sd) < 0:
                 return revert(f"{name} is not a finite non-negative number")
-            noise += float(sd) / float(mean)  # relative noise, both sides
+            rel = float(sd) / float(mean)
+            if not math.isfinite(rel):
+                return revert(f"{name} derived relative noise is not finite")
+            noise += rel
+            if not math.isfinite(noise):
+                return revert("derived noise margin is not finite")
     gain = float(candidate_tok_s) / float(baseline_tok_s) - 1.0
+    if not math.isfinite(gain):
+        return revert("derived gain is not finite (overflow)")
     required = float(min_gain) + noise
+    if not math.isfinite(required):
+        return revert("derived required gain is not finite", gain)
     if gain >= required:
         return {"decision": "keep",
                 "reason": f"verified +{gain*100:.1f}% tok/s (required {required*100:.1f}%)",
@@ -219,8 +320,9 @@ def decide(*, correctness_ok, baseline_tok_s, candidate_tok_s,
     return revert(f"gain {gain*100:+.1f}% below required {required*100:.1f}% "
                   f"(threshold {float(min_gain)*100:.1f}% + noise {noise*100:.1f}%)", gain)
 
-def _flatten_logits(v, shape=None):
-    """Flatten nested lists/tuples; return (flat, shape) or raise ValueError."""
+def _flatten_logits(v):
+    """Flatten nested lists/tuples; return (flat, shape) or raise ValueError.
+    A bare scalar is not logits — at least one axis is required."""
     if isinstance(v, (list, tuple)):
         if len(v) == 0:
             raise ValueError("empty logits")
@@ -239,14 +341,16 @@ def compare_logits(reference, candidate, *, atol=1e-4, rtol=1e-3,
                    require_argmax=True) -> dict:
     """Tolerance gate for logits/outputs vs upstream.
 
-    Rejects empty, ragged, shape-mismatched, non-numeric, bool, NaN and
-    inf logits on either side, and invalid tolerances. Argmax policy:
-    first-max index must match (default), because a flipped argmax is a
-    different generated token even inside tolerance; pass
-    require_argmax=False only for near-tie analysis, never for the gate."""
+    Rejects scalar, empty, ragged, shape-mismatched, non-numeric, bool,
+    NaN, inf and huge-int logits on either side, and invalid tolerances.
+    Argmax is PER ROW (last axis): every position's first-max index must
+    match, because a flipped argmax at any position is a different
+    generated token even inside tolerance and even if the global argmax
+    is unchanged. Derived errors must be finite."""
     def fail(reason, **kw):
         return {"ok": False, "reason": reason, "max_abs_err": kw.get("max_abs_err"),
-                "argmax_match": kw.get("argmax_match")}
+                "argmax_match": kw.get("argmax_match"),
+                "argmax_rows": kw.get("argmax_rows")}
     for name, tol in (("atol", atol), ("rtol", rtol)):
         if not _finite_number(tol) or float(tol) < 0:
             return fail(f"{name} must be a finite non-negative number")
@@ -255,29 +359,62 @@ def compare_logits(reference, candidate, *, atol=1e-4, rtol=1e-3,
     try:
         ref, ref_shape = _flatten_logits(reference)
         cand, cand_shape = _flatten_logits(candidate)
-    except (ValueError, TypeError) as e:
-        return fail(str(e))
+    except (ValueError, TypeError, RecursionError) as e:
+        return fail(str(e) or "invalid logits")
+    if ref_shape == () or cand_shape == ():
+        return fail("scalar logits are not a distribution")
     if ref_shape != cand_shape:
         return fail(f"shape mismatch {ref_shape} vs {cand_shape}")
-    argmax_ref = max(range(len(ref)), key=lambda i: ref[i])
-    argmax_cand = max(range(len(cand)), key=lambda i: cand[i])
-    argmax_match = argmax_ref == argmax_cand
+    row_len = ref_shape[-1]
+    argmax_rows = []
+    for r in range(len(ref) // row_len):
+        ref_row = ref[r * row_len:(r + 1) * row_len]
+        cand_row = cand[r * row_len:(r + 1) * row_len]
+        argmax_rows.append((max(range(row_len), key=lambda i: ref_row[i]),
+                            max(range(row_len), key=lambda i: cand_row[i])))
+    argmax_match = all(a == b for a, b in argmax_rows)
     max_err = 0.0
     for i, (a, b) in enumerate(zip(ref, cand)):
-        err = abs(a - b); max_err = max(max_err, err)
-        if err > float(atol) + float(rtol) * abs(a):
+        err = abs(a - b)
+        if not math.isfinite(err):
+            return fail(f"index {i}: derived error is not finite (overflow)",
+                        argmax_match=argmax_match, argmax_rows=argmax_rows)
+        max_err = max(max_err, err)
+        bound = float(atol) + float(rtol) * abs(a)
+        # bound may overflow to inf only when it mathematically exceeds
+        # every finite err, so the comparison stays sound.
+        if err > bound:
             return fail(f"index {i}: {a} vs {b}", max_abs_err=max_err,
-                        argmax_match=argmax_match)
+                        argmax_match=argmax_match, argmax_rows=argmax_rows)
     if require_argmax and not argmax_match:
-        return fail(f"argmax mismatch {argmax_ref} vs {argmax_cand} "
+        bad = next(i for i, (a, b) in enumerate(argmax_rows) if a != b)
+        return fail(f"argmax mismatch in row {bad}: "
+                    f"{argmax_rows[bad][0]} vs {argmax_rows[bad][1]} "
                     f"(within tolerance but different token)",
-                    max_abs_err=max_err, argmax_match=False)
+                    max_abs_err=max_err, argmax_match=False,
+                    argmax_rows=argmax_rows)
     return {"ok": True, "reason": "within tolerance", "max_abs_err": max_err,
-            "argmax_match": argmax_match, "shape": ref_shape}
+            "argmax_match": argmax_match, "argmax_rows": argmax_rows,
+            "shape": ref_shape}
+
+# llama-bench workload identity: every field that changes what the
+# tok/s number means. Rows differing in any of these are different
+# workloads, never duplicates of each other.
+_BENCH_INT_FIELDS = ("n_prompt", "n_gen", "n_batch", "n_ubatch",
+                     "n_threads", "n_threads_batch", "n_ctx", "n_gpu_layers")
+_BENCH_STR_FIELDS = ("model_filename", "model_type", "type_k", "type_v",
+                     "backend", "flash_attn")
 
 def parse_llama_bench(text) -> list[dict]:
-    """Parse llama-bench JSON output. Robust to null/NaN/missing fields
-    and duplicate rows: invalid rows are dropped, first duplicate wins."""
+    """Parse llama-bench JSON output.
+
+    Strict and crash-free: malformed rows (null/NaN/inf/huge-int/string
+    tok/s, bool or non-integer counts, wrong-typed fingerprint fields,
+    NaN/invalid stddev) are dropped, never repaired silently and never
+    raising. The workload fingerprint covers batch/ubatch, threads,
+    KV types and model identity; duplicates are exact-fingerprint
+    duplicates only, first wins. Each row carries its full workload
+    descriptor for the gate."""
     if not isinstance(text, str) or not text.strip():
         return []
     try:
@@ -297,28 +434,49 @@ def parse_llama_bench(text) -> list[dict]:
         tok_s = r.get("avg_ts")
         if not _finite_number(tok_s) or float(tok_s) <= 0:
             continue
-        n_prompt, n_gen = r.get("n_prompt"), r.get("n_gen")
-        if n_prompt is None and n_gen is None:
+        if r.get("n_prompt") is None and r.get("n_gen") is None:
             continue
-        for v in (n_prompt, n_gen):
-            if v is not None and (not _is_number(v) or float(v) < 0
-                                  or float(v) != int(float(v))):
-                break
-        else:
-            model = r.get("model_filename")
-            if model is not None and not isinstance(model, str):
+        workload, valid = {}, True
+        for f in _BENCH_INT_FIELDS:
+            v = r.get(f)
+            if v is None:
                 continue
-            stddev = r.get("stddev_ts")
-            if stddev is not None and (not _finite_number(stddev) or float(stddev) < 0):
-                stddev = None
-            key = (model, n_prompt, n_gen, r.get("n_threads"), r.get("type_k"),
-                   r.get("type_v"))
-            if key in seen:
+            if type(v) is not int or v < 0 or v > 2**63:
+                valid = False; break
+            workload[f] = v
+        if not valid:
+            continue
+        for f in _BENCH_STR_FIELDS:
+            v = r.get(f)
+            if v is None:
                 continue
-            seen.add(key)
-            out.append({"model": model, "n_prompt": n_prompt, "n_gen": n_gen,
-                        "tok_s": float(tok_s),
-                        "stddev": float(stddev) if stddev is not None else None})
+            if not isinstance(v, str):
+                valid = False; break
+            workload[f] = v
+        if not valid:
+            continue
+        stddev = r.get("stddev_ts")
+        if stddev is not None and (not _finite_number(stddev)
+                                   or float(stddev) < 0):
+            continue  # NaN/invalid stddev: row is not evidence
+        try:
+            fp = _workload_fingerprint(workload) if workload else None
+        except (ValueError, TypeError):
+            continue
+        if fp is None or fp in seen:
+            continue
+        seen.add(fp)
+        out.append({"model": workload.get("model_filename"),
+                    "n_prompt": workload.get("n_prompt"),
+                    "n_gen": workload.get("n_gen"),
+                    "n_batch": workload.get("n_batch"),
+                    "n_ubatch": workload.get("n_ubatch"),
+                    "n_threads": workload.get("n_threads"),
+                    "type_k": workload.get("type_k"),
+                    "type_v": workload.get("type_v"),
+                    "workload": workload,
+                    "tok_s": float(tok_s),
+                    "stddev": float(stddev) if stddev is not None else None})
     return out
 
 # ---------------------------------------------------------------- synthetic model
@@ -327,7 +485,7 @@ def synthetic_model_spec() -> dict:
     Random weights verify kernels/throughput; they say nothing about quality."""
     return {"arch": "llama", "n_layer": 4, "n_embd": 256, "n_head": 8,
             "n_head_kv": 8, "n_ff": 512, "n_vocab": 1024, "n_ctx": 512,
-            "dtype": "f16", "seed": 1337,
+            "dtype": "f32", "seed": 1337,
             "note": "generate GGUF locally via gguf-py writer; no download"}
 
 # ---------------------------------------------------------------- bundle
@@ -345,13 +503,18 @@ Honest numbers only — a revert with evidence beats a fake speedup."""
 _BUNDLE_EXCLUDE_DIRS = {".git", "build", ".venv", "__pycache__",
                         ".pytest_cache", ".replicate"}
 
+_BUNDLE_RESERVED = {"manifest.json", "benchmarks.json", "expert-prompt.txt",
+                    "notes.md"}
+
 def build_bundle(out_zip, *, round_no: int, include: list, benchmarks: dict,
-                 notes: str = "") -> dict:
+                 notes: str = "", require_tests: bool = True) -> dict:
     """Package a round like the Copperhead bundles: files + benchmarks +
     notes + SHA-256 manifest + expert prompt. Returns manifest dict.
 
-    Strict: missing include paths and duplicate archive names raise
-    (never silently skipped); benchmarks must be strict JSON (no NaN).
+    Strict: missing include paths, duplicate archive names, reserved
+    names (a second MANIFEST.json anywhere) and — by default — a bundle
+    with no test files all raise (never silently skipped); benchmarks
+    must be strict JSON (no NaN).
     The manifest hashes every file in the zip except MANIFEST.json
     itself, which cannot hash itself; the bundle SHA-256 is returned
     and printed by the CLI for out-of-band verification."""
@@ -363,8 +526,12 @@ def build_bundle(out_zip, *, round_no: int, include: list, benchmarks: dict,
         raise ValueError("notes must be a string")
     bench = json.dumps(benchmarks, indent=1, allow_nan=False).encode()
     out_zip = Path(out_zip); out_zip.parent.mkdir(parents=True, exist_ok=True)
+    if type(require_tests) is not bool:
+        raise ValueError("require_tests must be a bool")
     entries = {}  # arc -> bytes, duplicate detection
-    def add(arc, data):
+    def add(arc, data, generated=False):
+        if not generated and Path(arc).name.lower() in _BUNDLE_RESERVED:
+            raise ValueError(f"reserved bundle entry name: {arc}")
         if arc in entries:
             raise ValueError(f"duplicate bundle entry: {arc}")
         entries[arc] = data
@@ -380,10 +547,16 @@ def build_bundle(out_zip, *, round_no: int, include: list, benchmarks: dict,
                 add(str(f.relative_to(p.parent)), f.read_bytes())
         else:
             add(p.name, p.read_bytes())
-    add("benchmarks.json", bench)
-    add("EXPERT-PROMPT.txt", EXPERT_PROMPT.format(round=round_no).encode())
+    if require_tests and not any(
+            Path(a).name.startswith("test_") and a.endswith(".py")
+            for a in entries):
+        raise ValueError("bundle contains no test files (test_*.py); "
+                         "a round bundle must ship its tests")
+    add("benchmarks.json", bench, generated=True)
+    add("EXPERT-PROMPT.txt", EXPERT_PROMPT.format(round=round_no).encode(),
+        generated=True)
     if notes:
-        add("NOTES.md", notes.encode())
+        add("NOTES.md", notes.encode(), generated=True)
     manifest = {"project": "gas-giant", "round": round_no, "ts": time.time(),
                 "files": {arc: {"sha256": hashlib.sha256(data).hexdigest(),
                                 "size": len(data)}

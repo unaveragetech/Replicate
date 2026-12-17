@@ -12,14 +12,17 @@ def test_catalogue_ranked_and_learns(tmp_path):
     top = ranked[0][1]
     brain.record(top, decision="revert", measured_gain=-0.2, note="test")
     brain2 = GasGiantBrain(tmp_path / "ledger.jsonl")  # replay
-    assert brain2.area_fail[top.area] == 1
+    assert brain2.area_fail[(top.area, top.gain_kind)] == 1
 
 def test_gate_correctness_veto_and_gain():
     assert decide(correctness_ok=False, baseline_tok_s=100,
                   candidate_tok_s=200)["decision"] == "revert"
+    w = {"model": "tiny", "n_gen": 64}
     assert decide(correctness_ok=True, baseline_tok_s=100,
-                  candidate_tok_s=100.5)["decision"] == "revert"
-    d = decide(correctness_ok=True, baseline_tok_s=100, candidate_tok_s=110)
+                  candidate_tok_s=100.5, baseline_workload=w,
+                  candidate_workload=w)["decision"] == "revert"
+    d = decide(correctness_ok=True, baseline_tok_s=100, candidate_tok_s=110,
+               baseline_workload=w, candidate_workload=dict(w))
     assert d["decision"] == "keep" and abs(d["measured_gain"] - 0.1) < 1e-9
 
 def test_compare_logits():
@@ -38,6 +41,7 @@ def test_parse_llama_bench_and_synthetic_spec():
 def test_bundle_manifest(tmp_path):
     src = tmp_path / "src"; src.mkdir()
     (src / "a.txt").write_text("hello")
+    (src / "test_a.py").write_text("def test_a(): pass")
     out = tmp_path / "gas-giant-round0-bundle.zip"
     m = build_bundle(out, round_no=0, include=[src],
                      benchmarks={"tok_s": 1.0}, notes="round 0")
