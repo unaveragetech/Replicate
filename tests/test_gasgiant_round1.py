@@ -202,17 +202,23 @@ def test_tiny_gguf_roundtrip(tmp_path):
         build_gguf_bytes({**spec, "n_embd": 250})
 
 def test_logits_harness(tmp_path):
+    from gasgiant_helpers import bench_rows
+    samples = {"baseline": [100.0, 100.0, 100.0],
+               "candidate": [110.0, 110.0, 110.0]}
     base = dict(candidate="build-flags", area="build", attempt_id="h1",
-                workload=dict(HW), treatment={"candidate": "build-flags"},
+                workload=dict(HW),
+                treatment={"candidate": "build-flags", "area": "build"},
                 reference_logits=REF, candidate_logits=REF,
-                logits_shape=(1, 2),
-                timing_samples={"baseline": [100.0], "candidate": [110.0]})
+                logits_shape=(1, 2), timing_samples=samples,
+                bench_rows=bench_rows(HW, samples))
     ok = evaluate(**base)
     assert ok["decision"] == "keep" and ok["state"] == "verified"
+    bad_samples = {"baseline": [100.0, 100.0, 100.0],
+                   "candidate": [200.0, 200.0, 200.0]}
     bad = evaluate(**{**base, "attempt_id": "h2",
                       "candidate_logits": struct.pack("<2f", 1.0, 0.0),
-                      "timing_samples": {"baseline": [100.0],
-                                         "candidate": [200.0]}})
+                      "timing_samples": bad_samples,
+                      "bench_rows": bench_rows(HW, bad_samples)})
     assert bad["decision"] == "revert"
     # flat loader bypass removed: shape is required
     p = tmp_path / "logits.json"; p.write_text('{"logits": [1.5, 2.5]}')

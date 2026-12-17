@@ -3,7 +3,7 @@
   python scripts/gas_giant_round1_prep.py tiny-model out.gguf
   python scripts/gas_giant_round1_prep.py gate base.f32 cand.f32 \
       --shape 1,1024 --attempt-id try-1 \
-      --baseline-samples '[100,101]' --candidate-samples '[120,121]' \
+      --baseline-samples '[100,101,100]' --candidate-samples '[120,121,120]' \
       --workload '{"model":"tiny.gguf","n_vocab":1024,"seed":1337}' \
       --treatment '{"candidate":"build-flags"}'
 Decision/gain are derived by the verifier from evidence; there is no
@@ -29,7 +29,10 @@ def main(argv=None):
     g.add_argument("--candidate-samples", required=True, help="JSON list tok/s")
     g.add_argument("--workload", required=True, help="JSON workload descriptor")
     g.add_argument("--treatment", required=True, help="JSON treatment descriptor")
-    g.add_argument("--noise-margin", type=float, default=0.0)
+    g.add_argument("--baseline-bench-row", required=True,
+                   help="JSON parsed llama-bench row (baseline arm)")
+    g.add_argument("--candidate-bench-row", required=True,
+                   help="JSON parsed llama-bench row (candidate arm)")
     a = p.parse_args(argv)
     if a.cmd == "tiny-model":
         info = write_tiny_gguf(a.out, synthetic_model_spec())
@@ -44,7 +47,8 @@ def main(argv=None):
         logits_shape=shape,
         timing_samples={"baseline": json.loads(a.baseline_samples),
                         "candidate": json.loads(a.candidate_samples)},
-        noise_margin=a.noise_margin)
+        bench_rows={"baseline": json.loads(a.baseline_bench_row),
+                    "candidate": json.loads(a.candidate_bench_row)})
     print(json.dumps(result, indent=1))
     return 0 if result["decision"] == "keep" else 1
 

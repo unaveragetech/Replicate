@@ -60,6 +60,56 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 5 — expert round-4 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 4: 249/249 bundled, prior adversarial 101/144, new
+adversarial 9/34 — authoritative-evidence-boundary round:
+
+- Brain learns ONLY by committed attempt ID read back from the SQLite
+  ledger (`brain.learn(attempt_id)`; submit commits, reads back,
+  learns from the read-back). Record objects, dicts and serialized
+  records with state flipped to "committed" teach nothing; identity
+  must match the ledger row. Legacy `.jsonl` brain paths map to a
+  SQLite sidecar — the JSONL file is never read.
+- Correctness failure is excluded from performance reward:
+  `measured_gain=None`, observed gain kept separately as
+  `diagnostic_gain`, never learned; correctness failures counted
+  separately (`area_correctness_fail`).
+- Raw logits live in a content-addressed SQLite artifact store
+  (`logits_artifacts`, SHA-256 keyed). Commit stores artifacts +
+  record atomically and recomputes the summary from raw bytes;
+  replay/read-back recomputes again. Summary substitution, artifact
+  tampering and summary-only commits into an empty store all reject.
+  Export embeds raw artifacts base64 (self-contained, recomputed on
+  import).
+- Fixed versioned verification policy (`gas-giant-verification/5`:
+  atol/rtol/min_gain/noise/min-samples), not candidate-controlled —
+  drafts stating different tolerances reject; policy version +
+  fingerprint in every record and evidence fingerprint.
+- Workload evidence complete or revert (diagnostic only): bench rows
+  for both arms matching each other, the workload (model hash,
+  prompt/gen/threads/seed/...), timing samples, reps, tok/s/stddev;
+  minimum 3 samples per arm; candidate ID/area must match treatment
+  (and catalogue area/gain-kind/effort); workload model SHA-256 and
+  shape fields required.
+- Parser: partial-sample grouping is honest (`samples_complete`,
+  `partial_samples_ts`, no fabricated sample set); cpu_mask,
+  build_commit/build_number/build_type, n_parallel, backends, cpu/gpu
+  info in the workload fingerprint; duplicate measurement IDs drop
+  every row carrying them; aggregation bounds (reps/samples/stddev/
+  derived tok/s).
+- Bundle: hardlink/symlink input identity (input that IS the output,
+  or a duplicate included inode) rejects; publish is atomic
+  (temp + fsync + replace; failure leaves the prior bundle intact).
+- Binary loader: memoryview format/itemsize/contiguity/shape
+  contradictions reject; declared dtype/byte_order in JSON and
+  `.f16/.f32/.f64` suffix vs dtype argument contradictions reject.
+
+39 new round-5 tests; prior fixtures updated to complete evidence
+(3 samples/arm, bench rows, treatment area) and SQLite-only learning.
+Full suite: 288 passed.
+
 ## Round 4 — expert round-3 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.

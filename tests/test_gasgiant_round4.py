@@ -159,21 +159,18 @@ def test_export_cannot_overwrite_db_or_input(tmp_path):
         brain.export_jsonl(link)
     assert brain.export_jsonl(tmp_path / "ok.jsonl") == 1
 
-# ---- legacy JSONL: missing newline, retry timestamp idempotent
-def test_legacy_jsonl_missing_newline_and_retry(tmp_path):
+# ---- legacy JSONL: never read; SQLite sidecar is authoritative (round 5)
+def test_legacy_jsonl_never_read_sqlite_sidecar(tmp_path):
     path = tmp_path / "l.jsonl"
-    path.write_text('{"legacy": true}')  # no trailing newline
+    path.write_text('{"legacy": true}')  # serialized state teaches nothing
     brain = GasGiantBrain(path)
     committed = submit(brain, C, gain=0.2, attempt_id="j1")
-    lines = path.read_text().splitlines()
-    assert json.loads(lines[0]) == {"legacy": True}
-    assert json.loads(lines[1])["attempt_id"] == "j1"
-    # retry same attempt/evidence (new ts): no second line, no double learn
+    assert path.read_text() == '{"legacy": true}'  # untouched
+    assert (tmp_path / "l.jsonl.db").exists()
     again = submit(brain, C, gain=0.2, attempt_id="j1")
     assert again.ts == committed.ts
-    assert len(path.read_text().splitlines()) == 2
     assert brain.area_attempts[(C.area, C.gain_kind)] == 1
-    brain2 = GasGiantBrain(path)  # legacy line ignored, verified learned
+    brain2 = GasGiantBrain(path)  # replay from SQLite sidecar
     assert brain2.area_attempts == brain.area_attempts
     with pytest.raises(ValueError):
         submit(brain, C, gain=0.3, attempt_id="j1")

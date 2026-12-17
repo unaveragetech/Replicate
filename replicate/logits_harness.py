@@ -51,9 +51,18 @@ def load_logits(path, shape=None, dtype="f32", byte_order="little") -> list:
     rows. A flat JSON list without shape is rejected — flattening
     destroys row/vocab structure. Raw binary requires shape."""
     p = Path(path)
+    suffix_dtype = {".f16": "f16", ".f32": "f32", ".f64": "f64"}.get(p.suffix)
+    if suffix_dtype is not None and suffix_dtype != dtype:
+        raise ValueError(f"file suffix {p.suffix} contradicts dtype {dtype!r}")
     if p.suffix == ".json":
         data = json.loads(p.read_text())
         if isinstance(data, dict):
+            if data.get("dtype") is not None and data["dtype"] != dtype:
+                raise ValueError(f"declared dtype {data['dtype']!r} "
+                                 f"contradicts dtype {dtype!r}")
+            if data.get("byte_order") is not None and \
+                    data["byte_order"] != byte_order:
+                raise ValueError("declared byte_order contradicts argument")
             declared = data.get("shape", shape)
             values = data.get("logits")
             if values is None:
@@ -101,6 +110,10 @@ def load_logits_binary(path, shape, dtype="f32", byte_order="little") -> bytes:
     shape = _check_shape(shape)
     if dtype not in _DTYPES:
         raise ValueError(f"dtype {dtype!r} not in {sorted(_DTYPES)}")
+    suffix_dtype = {".f16": "f16", ".f32": "f32", ".f64": "f64"}.get(
+        Path(path).suffix)
+    if suffix_dtype is not None and suffix_dtype != dtype:
+        raise ValueError(f"file suffix contradicts dtype {dtype!r}")
     raw = Path(path).read_bytes()
     expected = math.prod(shape) * _DTYPES[dtype][1]
     if len(raw) != expected:
@@ -110,10 +123,9 @@ def load_logits_binary(path, shape, dtype="f32", byte_order="little") -> bytes:
 
 def evaluate(*, candidate, area, attempt_id, workload, treatment,
              reference_logits: bytes, candidate_logits: bytes,
-             logits_shape, timing_samples, effort=None,
+             logits_shape, timing_samples, bench_rows=None, effort=None,
              gain_kind="end_to_end_tok_s", note="",
-             logits_dtype="f32", byte_order="little",
-             atol=1e-4, rtol=1e-3, min_gain=0.01, noise_margin=0.0) -> dict:
+             logits_dtype="f32", byte_order="little") -> dict:
     """Verify one experiment from evidence. Returns the verified
     record dict (state 'verified'); commit via ExperimentLedger /
     GasGiantBrain.submit before anything learns from it."""
@@ -122,7 +134,7 @@ def evaluate(*, candidate, area, attempt_id, workload, treatment,
         workload=workload, treatment=treatment,
         reference_logits=reference_logits,
         candidate_logits=candidate_logits, logits_shape=tuple(logits_shape),
-        timing_samples=timing_samples, effort=effort, gain_kind=gain_kind,
-        note=note, logits_dtype=logits_dtype, byte_order=byte_order,
-        atol=atol, rtol=rtol, min_gain=min_gain, noise_margin=noise_margin)
+        timing_samples=timing_samples, bench_rows=bench_rows,
+        effort=effort, gain_kind=gain_kind,
+        note=note, logits_dtype=logits_dtype, byte_order=byte_order)
     return ExperimentVerifier().verify(draft).to_dict()

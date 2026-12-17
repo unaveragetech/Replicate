@@ -17,7 +17,7 @@ locally with random weights (see ``synthetic_model_spec``); a real
 model is never required to verify kernels or measure tok/s.
 """
 from __future__ import annotations
-import hashlib, json, math, os, sqlite3, struct, tempfile, time, uuid, zipfile
+import base64, hashlib, json, math, os, sqlite3, struct, tempfile, time, uuid, zipfile
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -33,6 +33,21 @@ MIN_PLAUSIBLE_GAIN = -1.0    # exclusive: positive tok/s ratio gain > -1
 MAX_TOK_S = 1e9
 GAIN_KINDS = ("end_to_end_tok_s", "tooling_wall_time")
 DECISIONS = ("keep", "revert")
+
+# Fixed, versioned verification policy. Tolerances/thresholds are NOT
+# candidate-controlled: a draft stating different values is rejected,
+# and the policy fingerprint is part of every evidence fingerprint.
+VERIFICATION_POLICY = {
+    "version": "gas-giant-verification/5",
+    "atol": 1e-4, "rtol": 1e-3, "require_argmax": True,
+    "min_gain": 0.01, "noise_margin": 0.0,
+    "min_samples_per_arm": 3,
+    "require_bench_rows": True, "require_model_sha256": True,
+}
+def verification_policy_fingerprint() -> str:
+    canon = json.dumps(_canonical(VERIFICATION_POLICY), sort_keys=True,
+                       separators=(",", ":"))
+    return hashlib.sha256(canon.encode()).hexdigest()
 
 def _is_number(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
@@ -297,32 +312,31 @@ class GasGiantBrain:
     attempt is idempotent even if the retry timestamp differs."""
     MAX_GAIN = MAX_PLAUSIBLE_GAIN
     def __init__(self, ledger_path=None):
-        self.ledger_path = Path(ledger_path) if ledger_path else \
+        given = Path(ledger_path) if ledger_path else \
             Path.home() / ".cache" / "replicate" / "gas-giant-ledger.db"
+        self.ledger_path = given
+        # Learning is SQLite-only. A legacy .jsonl path is a label: the
+        # authoritative ledger is its .db sidecar, and the JSONL file
+        # itself is never read (flipping "state" in serialized JSONL
+        # teaches nothing).
+        self._sqlite_path = given if given.suffix in (".db", ".sqlite", ".sqlite3") \
+            else Path(str(given) + ".db")
+        self._sqlite = True
         self.area_gain = {}
         self.area_fail = {}
+        self.area_correctness_fail = {}
         self.area_attempts = {}
         self._attempts = {}  # attempt_id -> identity_json (ts/state-free)
-        self._sqlite = self.ledger_path.suffix in (".db", ".sqlite", ".sqlite3")
         self._replay()
 
-    # -- replay: only verified + committed records teach
+    def _ledger(self):
+        return ExperimentLedger(self._sqlite_path)
+
+    # -- replay: only records read back from SQLite (raw logits
+    # recomputed from the artifact store) teach
     def _replay(self):
-        if self._sqlite:
-            if not self.ledger_path.exists(): return
-            for rec in ExperimentLedger(self.ledger_path).records():
-                self._learn_committed(rec, replay=True)
-            return
-        if not self.ledger_path.exists(): return
-        for line in self.ledger_path.read_text(errors="replace").splitlines():
-            line = line.strip()
-            if not line: continue
-            try:
-                rec = VerifiedExperiment.from_dict(json.loads(line))
-            except Exception:
-                continue  # legacy/unverified/corrupt: never learns
-            if rec.state is not ExperimentState.COMMITTED:
-                continue
+        if not self._sqlite_path.exists(): return
+        for rec in self._ledger().records():
             self._learn_committed(rec, replay=True)
 
     def _learn_committed(self, rec, replay=False):
@@ -354,106 +368,80 @@ class GasGiantBrain:
             self.area_gain[key] = gain_entry
         if rec.decision == "revert":
             self.area_fail[key] = self.area_fail.get(key, 0) + 1
+        if not rec.correctness_ok:
+            self.area_correctness_fail[key] = \
+                self.area_correctness_fail.get(key, 0) + 1
         return True
 
-    def learn(self, committed) -> bool:
-        """Learn from one committed verified experiment."""
-        return self._learn_committed(committed)
+    def learn(self, attempt_id) -> bool:
+        """Learn ONLY by committed attempt ID, read back from the
+        SQLite ledger (raw logits recomputed from artifacts). Passing
+        a record object/dict — e.g. a serialized verified record with
+        its state flipped to "committed" — is rejected: if it is not
+        in the ledger, it does not teach."""
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise ValueError("brain learns only by committed attempt ID "
+                             "read back from the SQLite ledger; record "
+                             "objects and serialized state are not accepted")
+        rec = self._ledger().get(attempt_id)
+        if rec is None:
+            raise ValueError(f"attempt_id {attempt_id!r} is not committed "
+                             "in the SQLite ledger")
+        return self._learn_committed(rec)
 
     def submit(self, draft) -> "VerifiedExperiment":
-        """Draft -> verify (derive decision/gain) -> commit -> learn.
-        Returns the committed experiment. A retry of the same attempt
-        with identical evidence returns the original committed record
-        and does not learn twice, whatever its timestamp."""
+        """Draft -> verify -> commit to SQLite -> read back by attempt
+        ID (recomputing raw logits) -> learn from the read-back record.
+        Retry of the same attempt/evidence is idempotent."""
         if not isinstance(draft, ExperimentDraft):
             raise ValueError("submit requires an ExperimentDraft carrying "
                              "evidence; asserted decision/gain is not accepted")
         verified = ExperimentVerifier().verify(draft)
-        if self._sqlite:
-            committed = ExperimentLedger(self.ledger_path).append(verified)
-        else:
-            committed = self._append_legacy_jsonl(verified)
-        self._learn_committed(committed)
-        return committed
-
-    def _append_legacy_jsonl(self, verified):
-        committed = verified._with_state(ExperimentState.COMMITTED)
-        # idempotent retry: same attempt + same identity (ts ignored)
-        if self.ledger_path.exists():
-            for line in self.ledger_path.read_text(errors="replace").splitlines():
-                line = line.strip()
-                if not line: continue
-                try:
-                    old = VerifiedExperiment.from_dict(json.loads(line))
-                except Exception:
-                    continue
-                if old.attempt_id == committed.attempt_id:
-                    if old.identity_json() == committed.identity_json():
-                        return old._with_state(ExperimentState.COMMITTED)
-                    raise ValueError(f"attempt_id {committed.attempt_id!r} "
-                                     "already committed with different evidence")
-        self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        prefix = b""
-        if self.ledger_path.exists() and self.ledger_path.stat().st_size:
-            with open(self.ledger_path, "rb") as f:
-                f.seek(-1, os.SEEK_END)
-                if f.read(1) != b"\n":
-                    prefix = b"\n"  # legacy file missing trailing newline
-        data = prefix + (committed.canonical_json() + "\n").encode()
-        fd = os.open(self.ledger_path,
-                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        try:
-            written = os.write(fd, data)
-            if written != len(data):
-                raise OSError("short ledger write")
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        return committed
+        committed = self._ledger().append(verified)
+        read_back = self._ledger().get(committed.attempt_id)
+        if read_back is None or read_back.identity_json() != committed.identity_json():
+            raise ValueError("committed record failed read-back verification")
+        self._learn_committed(read_back)
+        return read_back
 
     def record(self, item, **kw):
-        """Pipeline entry point. Accepts an ExperimentDraft (verify,
-        commit, learn) or a committed VerifiedExperiment (learn).
-        Asserted decision/measured_gain kwargs are rejected: outcomes
-        are derived from evidence, never stated."""
+        """Pipeline entry point: an ExperimentDraft (verify, commit,
+        read back, learn), a committed attempt ID (read back, learn),
+        or a VerifiedExperiment whose attempt ID + identity must match
+        the ledger row (the ledger copy is what learns)."""
         if kw:
             raise ValueError("asserted outcomes are not accepted "
                              f"({sorted(kw)}); submit an ExperimentDraft "
                              "carrying logits + timing-sample evidence")
         if isinstance(item, ExperimentDraft):
             return self.submit(item)
-        if isinstance(item, VerifiedExperiment):
+        if isinstance(item, str):
             self.learn(item)
-            return item
+            return self._ledger().get(item)
+        if isinstance(item, VerifiedExperiment):
+            read_back = self._ledger().get(item.attempt_id)
+            if read_back is None:
+                raise ValueError(f"attempt_id {item.attempt_id!r} is not "
+                                 "committed in the SQLite ledger; "
+                                 "serialized state does not teach")
+            if read_back.identity_json() != item.identity_json():
+                raise ValueError("record identity does not match the "
+                                 "committed ledger row")
+            self._learn_committed(read_back)
+            return read_back
         raise ValueError("record requires an ExperimentDraft or a committed "
-                         "VerifiedExperiment")
+                         "attempt ID")
 
     def export_jsonl(self, path) -> int:
-        """Export committed verified records. Never overwrites the
-        ledger/database (or its WAL/journal) it reads from."""
+        """Export committed records (with raw-logits artifacts embedded
+        base64) from SQLite. Never overwrites the ledger/label."""
         dest = Path(path)
-        sources = [self.ledger_path,
-                   Path(str(self.ledger_path) + "-wal"),
-                   Path(str(self.ledger_path) + "-shm"),
-                   Path(str(self.ledger_path) + "-journal")]
+        sources = [self.ledger_path, self._sqlite_path,
+                   Path(str(self._sqlite_path) + "-wal"),
+                   Path(str(self._sqlite_path) + "-shm"),
+                   Path(str(self._sqlite_path) + "-journal")]
         _reject_overwrite(dest, sources, "export_jsonl")
-        if self._sqlite:
-            return ExperimentLedger(self.ledger_path).export_jsonl(dest)
-        lines, seen = [], set()
-        if self.ledger_path.exists():
-            for line in self.ledger_path.read_text(errors="replace").splitlines():
-                line = line.strip()
-                if not line: continue
-                try:
-                    rec = VerifiedExperiment.from_dict(json.loads(line))
-                except Exception:
-                    continue
-                if rec.state is not ExperimentState.COMMITTED:
-                    continue
-                if rec.attempt_id in seen: continue
-                seen.add(rec.attempt_id); lines.append(rec.canonical_json())
-        _atomic_write(dest, "".join(l + "\n" for l in lines).encode())
-        return len(lines)
+        return self._ledger().export_jsonl(dest)
 
     def fail_rate(self, area, gain_kind="end_to_end_tok_s") -> float:
         key = (area, gain_kind)
@@ -621,14 +609,17 @@ def compare_logits(reference, candidate, *, atol=1e-4, rtol=1e-3,
 # dropped from evidence.
 _BENCH_INT_FIELDS = ("n_prompt", "n_gen", "n_batch", "n_ubatch",
                      "n_threads", "n_threads_batch", "n_ctx", "n_gpu_layers",
-                     "n_depth", "seed", "reps", "n_reps")
+                     "n_depth", "seed", "reps", "n_reps", "n_parallel",
+                     "build_number")
 _BENCH_STR_FIELDS = ("model_filename", "model_type", "model_sha256",
-                     "model_sha", "type_k", "type_v", "backend")
+                     "model_sha", "type_k", "type_v", "backend",
+                     "cpu_mask", "build_commit", "build_type", "cpu_info",
+                     "gpu_info", "numa", "rpc")
 _BENCH_BOOL_FIELDS = ("flash_attn", "use_mmap", "mmap", "use_mlock",
                       "no_kv_offload", "split_mode_none")
 # int fields that must be positive when present (zero = no work / invalid)
 _BENCH_POSITIVE = {"n_batch", "n_ubatch", "n_threads", "n_threads_batch",
-                   "n_ctx", "reps", "n_reps"}
+                   "n_ctx", "reps", "n_reps", "n_parallel"}
 
 def _reject_duplicate_keys(pairs):
     obj = {}
@@ -703,8 +694,25 @@ def parse_llama_bench(text) -> list[dict]:
         rows = data["results"]
     else:
         return []
+    # duplicate measurement IDs: same measurement counted twice is
+    # corrupt evidence; every row carrying a duplicated ID is dropped
+    _mid_keys = ("measurement_id", "measurement_uuid", "run_id")
+    _mid_seen, _mid_dup = {}, set()
+    for r in rows:
+        if isinstance(r, dict):
+            for k in _mid_keys:
+                v = r.get(k)
+                if isinstance(v, (str, int)) and not isinstance(v, bool):
+                    key = (k, str(v))
+                    if key in _mid_seen: _mid_dup.add(key)
+                    _mid_seen[key] = True
     groups, order = {}, []
     for r in rows:
+        if isinstance(r, dict) and any(
+                (k, str(r.get(k))) in _mid_dup for k in _mid_keys
+                if isinstance(r.get(k), (str, int))
+                and not isinstance(r.get(k), bool)):
+            continue
         if not isinstance(r, dict) or not _json_value_ok(r):
             continue
         tok_s = r.get("avg_ts")
@@ -743,6 +751,8 @@ def parse_llama_bench(text) -> list[dict]:
         for f in _BENCH_STR_FIELDS:
             v = r.get(f)
             if v is None: continue
+            if f == "cpu_mask" and type(v) is int and v >= 0:
+                workload[f] = str(v); continue
             if not isinstance(v, str) or not v:
                 valid = False; break
             if f in ("model_sha256", "model_sha") and (
@@ -754,6 +764,12 @@ def parse_llama_bench(text) -> list[dict]:
         # canonical hash alias: sha and sha256 are one identity
         if "model_sha" in workload:
             workload["model_sha256"] = workload.pop("model_sha")
+        if r.get("backends") is not None:
+            v = r["backends"]
+            if (not isinstance(v, list) or not v
+                    or any(not isinstance(x, str) or not x for x in v)):
+                continue
+            workload["backends"] = list(v)
         for f in _BENCH_BOOL_FIELDS:
             v = r.get(f)
             if v is None: continue
@@ -764,15 +780,18 @@ def parse_llama_bench(text) -> list[dict]:
         if "mmap" in workload:
             workload["use_mmap"] = workload.pop("mmap")
         reps = r.get("reps", r.get("n_reps"))
-        if reps is not None and (type(reps) is not int or reps <= 0):
+        if reps is not None and (type(reps) is not int or reps <= 0
+                                 or reps > 100000):
             continue
         stddev = r.get("stddev_ts")
         if stddev is not None and (not _finite_number(stddev)
-                                   or float(stddev) < 0):
+                                   or float(stddev) < 0
+                                   or float(stddev) > MAX_TOK_S):
             continue
         samples = r.get("samples_ts")
         if samples is not None:
             if (not isinstance(samples, list) or not samples
+                    or len(samples) > 100000
                     or any(not _finite_number(v) or float(v) <= 0
                            or float(v) > MAX_TOK_S for v in samples)):
                 continue
@@ -808,23 +827,41 @@ def parse_llama_bench(text) -> list[dict]:
         all_samples = [v for e in entries if e["samples"] for v in e["samples"]]
         have_all_samples = all(e["samples"] for e in entries)
         total_reps = sum(e["reps"] for e in entries)
+        if total_reps > 100000 or len(entries) > 10000:
+            continue  # aggregation beyond plausible bounds: not evidence
         if have_all_samples and all_samples:
             tok_s = _mean(all_samples)
             stddev = _pstdev(all_samples)
             samples = all_samples
         else:
             tok_s = sum(e["avg"] * e["reps"] for e in entries) / total_reps
-            samples = all_samples or None
+            # partial samples are NOT the sample set: present honestly
+            samples = None
             if len(entries) == 1:
                 stddev = entries[0]["stddev"]
             elif all(e["stddev"] is not None for e in entries):
                 var = sum(e["reps"] * (e["stddev"] ** 2
                                        + (e["avg"] - tok_s) ** 2)
                           for e in entries) / total_reps
+                if not math.isfinite(var):
+                    continue
                 stddev = math.sqrt(var)
             else:
                 stddev = None
+        if (not math.isfinite(tok_s) or tok_s <= 0 or tok_s > MAX_TOK_S
+                or (stddev is not None and (not math.isfinite(stddev)
+                                            or stddev < 0
+                                            or stddev > MAX_TOK_S))
+                or (samples is not None and len(samples) != total_reps)):
+            continue
         out.append({"model": workload.get("model_filename"),
+                    "samples_complete": bool(have_all_samples),
+                    "partial_samples_ts": (all_samples
+                                           if not have_all_samples and all_samples
+                                           else None),
+                    "cpu_mask": workload.get("cpu_mask"),
+                    "build_commit": workload.get("build_commit"),
+                    "n_parallel": workload.get("n_parallel"),
                     "model_sha256": workload.get("model_sha256"),
                     "seed": workload.get("seed"),
                     "n_depth": workload.get("n_depth"),
@@ -944,6 +981,36 @@ def _validate_logits_metadata(meta, require_evidence=False):
     if rows is not None: out["argmax_rows"] = rows
     return out
 
+
+def _blob_bytes(blob, *, shape=None, dtype=None, byte_order=None):
+    """Bytes from bytes/bytearray/memoryview, rejecting contradictions:
+    a memoryview whose format/itemsize/shape/stride/readonly-ness
+    disagrees with the declared dtype/shape is not raw logits bytes.
+    Returns bytes or raises ValueError."""
+    if isinstance(blob, (bytes, bytearray)):
+        return bytes(blob)
+    if isinstance(blob, memoryview):
+        mv = blob
+        fmt = mv.format or "B"
+        if fmt not in ("B", "b"):
+            raise ValueError(f"memoryview format {fmt!r} contradicts raw "
+                             f"byte logits (dtype {dtype!r}); pass bytes")
+        if mv.itemsize != 1:
+            raise ValueError("memoryview itemsize contradicts byte logits")
+        if not mv.c_contiguous:
+            raise ValueError("non-contiguous memoryview is not raw logits")
+        if mv.ndim not in (0, 1):
+            raise ValueError(f"memoryview ndim {mv.ndim} contradicts "
+                             f"declared shape {shape!r}")
+        if mv.shape is not None and len(mv.shape) == 1 and shape is not None:
+            count = math.prod(shape)
+            elem = _LOGITS_DTYPES[dtype][1] if dtype in _LOGITS_DTYPES else 1
+            if mv.shape[0] not in (count, count * elem):
+                raise ValueError(f"memoryview shape {mv.shape} contradicts "
+                                 f"declared shape {shape}")
+        return mv.tobytes()
+    raise ValueError(f"logits must be bytes, not {type(blob).__name__}")
+
 def compare_logits_binary(reference: bytes, candidate: bytes, *, shape,
                           dtype="f32", byte_order="little",
                           atol=1e-4, rtol=1e-3, require_argmax=True) -> dict:
@@ -964,12 +1031,17 @@ def compare_logits_binary(reference: bytes, candidate: bytes, *, shape,
                                           "byte_order": byte_order})
     except ValueError as e:
         return fail(str(e))
+    blobs = {}
     for name, blob in (("reference", reference), ("candidate", candidate)):
-        if not isinstance(blob, (bytes, bytearray, memoryview)):
-            return fail(f"{name} logits must be bytes, not {type(blob).__name__}")
-        if len(blob) != meta["nbytes"]:
-            return fail(f"{name} logits {len(blob)} bytes != declared "
+        try:
+            blobs[name] = _blob_bytes(blob, shape=meta["shape"], dtype=dtype,
+                                      byte_order=byte_order)
+        except ValueError as e:
+            return fail(f"{name} logits: {e}")
+        if len(blobs[name]) != meta["nbytes"]:
+            return fail(f"{name} logits {len(blobs[name])} bytes != declared "
                         f"{meta['nbytes']} (shape {meta['shape']} {dtype})")
+    reference, candidate = blobs["reference"], blobs["candidate"]
     fmt_char, _ = _LOGITS_DTYPES[dtype]
     prefix = "<" if byte_order == "little" else ">"
     count = meta["nbytes"] // _LOGITS_DTYPES[dtype][1]
@@ -1042,12 +1114,132 @@ def _workload_vocab(workload):
         raise ValueError("workload vocab aliases contradict each other")
     return vals[0]
 
-def _derive_outcome(*, workload, logits, timing_samples, min_gain,
-                    noise_margin):
-    """The one derivation: correctness from logits evidence + vocab,
-    gain/noise from raw samples, decision from the gate. Verifier and
-    record validation both call this, so a stored keep that contradicts
-    its evidence cannot validate."""
+def _bench_row_problems(row, arm, workload, samples):
+    """One arm's llama-bench row must match the workload + samples."""
+    if not isinstance(row, (dict, MappingProxyType)) or not row:
+        return [f"{arm} bench row missing"]
+    row = _thaw(row); problems = []
+    rw = row.get("workload")
+    if not isinstance(rw, dict) or not rw:
+        return [f"{arm} bench row has no workload descriptor"]
+    try:
+        fp = workload_fingerprint(rw)
+    except (ValueError, TypeError) as e:
+        return [f"{arm} bench row workload invalid: {e}"]
+    if row.get("workload_fingerprint") != fp:
+        problems.append(f"{arm} bench row fingerprint mismatch")
+    # model hash agreement: row workload, row summary, draft workload
+    hashes = {str(x).lower() for x in
+              (rw.get("model_sha256"), row.get("model_sha256"),
+               workload.get("model_sha256")) if x is not None}
+    if len(hashes) != 1:
+        problems.append(f"{arm} model hash disagreement {sorted(hashes)}")
+    for f in ("n_prompt", "n_gen", "n_threads", "seed", "n_batch",
+              "n_ubatch", "n_ctx", "type_k", "type_v", "cpu_mask",
+              "build_commit", "n_parallel"):
+        if f in workload and rw.get(f) != workload.get(f):
+            problems.append(f"{arm} bench row {f}={rw.get(f)!r} != "
+                            f"workload {workload.get(f)!r}")
+        if f in ("n_prompt", "n_gen", "n_threads", "seed") and f not in rw:
+            problems.append(f"{arm} bench row workload missing {f}")
+    rs = row.get("samples_ts")
+    if not isinstance(rs, list) or [float(v) for v in rs] != list(samples):
+        problems.append(f"{arm} bench row samples do not match timing samples")
+    if row.get("reps") != len(samples):
+        problems.append(f"{arm} bench row reps != sample count")
+    if row.get("samples_complete") is False:
+        problems.append(f"{arm} bench row samples incomplete (partial)")
+    tok = row.get("tok_s")
+    if not _finite_number(tok) or not math.isclose(
+            float(tok), _mean(samples), rel_tol=1e-9, abs_tol=1e-9):
+        problems.append(f"{arm} bench row tok_s contradicts samples")
+    sd = row.get("stddev")
+    if sd is not None and (not _finite_number(sd) or not math.isclose(
+            float(sd), _pstdev(samples), rel_tol=1e-6, abs_tol=1e-9)):
+        problems.append(f"{arm} bench row stddev contradicts samples")
+    return problems
+
+def _evidence_problems(*, candidate, area, gain_kind, effort, workload,
+                       treatment, timing_samples, bench_rows):
+    """Workload-evidence completeness. Any problem => revert with no
+    performance reward (diagnostic gain only)."""
+    problems = []
+    w, t = _thaw(workload), _thaw(treatment)
+    # candidate ID / area match treatment (and catalogue when known)
+    if t.get("candidate") != candidate:
+        problems.append(f"treatment candidate {t.get('candidate')!r} != "
+                        f"candidate {candidate!r}")
+    if t.get("area") != area:
+        problems.append(f"treatment area {t.get('area')!r} != area {area!r}")
+    known = {c.id: c for c in CATALOGUE}.get(candidate)
+    if known is not None:
+        if known.area != area:
+            problems.append(f"area {area!r} != catalogue area {known.area!r} "
+                            f"for {candidate!r}")
+        if known.gain_kind != gain_kind:
+            problems.append(f"gain_kind {gain_kind!r} != catalogue "
+                            f"{known.gain_kind!r} for {candidate!r}")
+        if effort is not None and float(effort) != float(known.effort):
+            problems.append("effort contradicts catalogue candidate")
+    # workload completeness
+    sha = w.get("model_sha256")
+    if not isinstance(sha, str) or len(sha) != 64 or any(
+            c not in "0123456789abcdefABCDEF" for c in sha):
+        problems.append("workload model_sha256 missing/invalid")
+    if not (isinstance(w.get("model"), str) and w.get("model")) and \
+            not (isinstance(w.get("model_filename"), str)
+                 and w.get("model_filename")):
+        problems.append("workload model name missing")
+    for f in ("seed", "n_threads", "n_prompt", "n_gen"):
+        if type(w.get(f)) is not int:
+            problems.append(f"workload {f} missing/not int")
+    if type(w.get("n_threads")) is int and w["n_threads"] <= 0:
+        problems.append("workload n_threads must be positive")
+    if type(w.get("n_prompt")) is int and type(w.get("n_gen")) is int:
+        if w["n_prompt"] < 0 or w["n_gen"] < 0 or \
+                w["n_prompt"] + w["n_gen"] <= 0:
+            problems.append("workload n_prompt/n_gen invalid")
+    # min samples per arm (fixed policy)
+    samples = _validate_timing_samples(timing_samples, require_arms=True)
+    minimum = VERIFICATION_POLICY["min_samples_per_arm"]
+    for arm in ("baseline", "candidate"):
+        if len(samples[arm]) < minimum:
+            problems.append(f"{arm} has {len(samples[arm])} samples < "
+                            f"policy minimum {minimum}")
+    # bench rows match each other + workload + samples
+    if not isinstance(bench_rows, (dict, MappingProxyType)) or \
+            set(bench_rows) != {"baseline", "candidate"}:
+        problems.append("bench rows for both arms required")
+    else:
+        fps = []
+        for arm in ("baseline", "candidate"):
+            problems += _bench_row_problems(bench_rows[arm], arm, w,
+                                            samples[arm])
+            rw = _thaw(bench_rows[arm]).get("workload") \
+                if isinstance(bench_rows[arm], (dict, MappingProxyType)) else None
+            if isinstance(rw, dict) and rw:
+                try: fps.append(workload_fingerprint(rw))
+                except (ValueError, TypeError): pass
+        if len(fps) == 2 and fps[0] != fps[1]:
+            problems.append("baseline/candidate bench rows are different "
+                            "workloads")
+        mids = []
+        for arm in ("baseline", "candidate"):
+            row = _thaw(bench_rows[arm]) if isinstance(
+                bench_rows[arm], (dict, MappingProxyType)) else {}
+            for k in ("measurement_id", "measurement_uuid", "run_id"):
+                if row.get(k) is not None:
+                    mids.append((k, str(row[k])))
+        if len(mids) != len(set(mids)):
+            problems.append("duplicate measurement ID across bench rows")
+    return problems
+
+def _derive_outcome(*, candidate, area, gain_kind, effort, workload,
+                    treatment, logits, timing_samples, bench_rows):
+    """The one derivation, under the fixed verification policy.
+    Correctness failure or incomplete evidence: measured_gain is None
+    (excluded from performance reward); the observed gain is reported
+    separately as diagnostic_gain and never teaches the brain."""
     meta = _validate_logits_metadata(logits, require_evidence=True)
     samples = _validate_timing_samples(timing_samples, require_arms=True)
     vocab = _workload_vocab(workload)
@@ -1059,14 +1251,8 @@ def _derive_outcome(*, workload, logits, timing_samples, min_gain,
     stats = {"baseline_tok_s": _mean(base), "candidate_tok_s": _mean(cand),
              "baseline_stddev": _pstdev(base),
              "candidate_stddev": _pstdev(cand)}
-    gate = decide(correctness_ok=correctness_ok,
-                  baseline_tok_s=stats["baseline_tok_s"],
-                  candidate_tok_s=stats["candidate_tok_s"],
-                  min_gain=min_gain, noise_margin=noise_margin,
-                  baseline_workload=_thaw(workload),
-                  candidate_workload=_thaw(workload),
-                  baseline_stddev=stats["baseline_stddev"],
-                  candidate_stddev=stats["candidate_stddev"])
+    gain = stats["candidate_tok_s"] / stats["baseline_tok_s"] - 1.0
+    diagnostic = gain if _valid_gain(gain) else None
     if not correctness_ok:
         if not vocab_ok:
             why = (f"workload vocab {vocab!r} != logits shape[-1] "
@@ -1075,19 +1261,37 @@ def _derive_outcome(*, workload, logits, timing_samples, min_gain,
             why = "per-row argmax mismatch"
         else:
             why = f"logits evidence not ok: {meta.get('reason', '')}"
-        gain = stats["candidate_tok_s"] / stats["baseline_tok_s"] - 1.0
         return {"decision": "revert", "reason": f"correctness veto: {why}",
-                "measured_gain": gain if _valid_gain(gain) else None,
+                "measured_gain": None, "diagnostic_gain": diagnostic,
                 "correctness_ok": False, **stats}
-    return {**gate, "correctness_ok": True, **stats}
+    problems = _evidence_problems(
+        candidate=candidate, area=area, gain_kind=gain_kind, effort=effort,
+        workload=workload, treatment=treatment,
+        timing_samples=timing_samples, bench_rows=bench_rows)
+    if problems:
+        return {"decision": "revert",
+                "reason": "incomplete workload evidence: " + "; ".join(problems),
+                "measured_gain": None, "diagnostic_gain": diagnostic,
+                "correctness_ok": True, **stats}
+    gate = decide(correctness_ok=True,
+                  baseline_tok_s=stats["baseline_tok_s"],
+                  candidate_tok_s=stats["candidate_tok_s"],
+                  min_gain=VERIFICATION_POLICY["min_gain"],
+                  noise_margin=VERIFICATION_POLICY["noise_margin"],
+                  baseline_workload=_thaw(workload),
+                  candidate_workload=_thaw(workload),
+                  baseline_stddev=stats["baseline_stddev"],
+                  candidate_stddev=stats["candidate_stddev"])
+    return {**gate, "diagnostic_gain": None,
+            "correctness_ok": True, **stats}
 
 def _evidence_fingerprint(workload_fp, treatment_fp, logits, samples,
-                          min_gain, noise_margin):
+                          bench_rows):
     payload = {"workload_fingerprint": workload_fp,
                "treatment_fingerprint": treatment_fp,
+               "policy_fingerprint": verification_policy_fingerprint(),
                "logits": _thaw(logits), "timing_samples": _thaw(samples),
-               "min_gain": float(min_gain),
-               "noise_margin": float(noise_margin)}
+               "bench_rows": _thaw(bench_rows) if bench_rows else None}
     canon = json.dumps(_canonical(payload), sort_keys=True,
                        separators=(",", ":"))
     return hashlib.sha256(canon.encode()).hexdigest()
@@ -1105,6 +1309,7 @@ class ExperimentDraft:
     candidate_logits: bytes
     logits_shape: tuple
     timing_samples: dict
+    bench_rows: dict | None = None
     effort: float | None = None
     gain_kind: str = "end_to_end_tok_s"
     note: str = ""
@@ -1133,13 +1338,14 @@ class ExperimentDraft:
             raise ValueError(f"effort {self.effort!r} outside [0, 1]")
         if not isinstance(self.note, str):
             raise ValueError("note must be a string")
-        for name, v, lo, hi in (("atol", self.atol, 0, None),
-                                ("rtol", self.rtol, 0, None),
-                                ("min_gain", self.min_gain, 0, 1),
-                                ("noise_margin", self.noise_margin, 0, 1)):
-            if not _finite_number(v) or float(v) < lo \
-                    or (hi is not None and float(v) > hi):
-                raise ValueError(f"{name} invalid: {v!r}")
+        for name in ("atol", "rtol", "min_gain", "noise_margin"):
+            v = getattr(self, name)
+            if not _finite_number(v) or float(v) != VERIFICATION_POLICY[name]:
+                raise ValueError(
+                    f"{name}={v!r} rejected: verification policy "
+                    f"{VERIFICATION_POLICY['version']} fixes {name}="
+                    f"{VERIFICATION_POLICY[name]}; tolerances are not "
+                    "candidate-controlled")
         workload_fingerprint(self.workload)
         treatment_fingerprint(self.treatment)
         _workload_vocab(self.workload)
@@ -1148,17 +1354,25 @@ class ExperimentDraft:
              "byte_order": self.byte_order})
         for name, blob in (("reference_logits", self.reference_logits),
                            ("candidate_logits", self.candidate_logits)):
-            if not isinstance(blob, (bytes, bytearray, memoryview)):
-                raise ValueError(f"{name} must be bytes")
-            if len(blob) != meta["nbytes"]:
-                raise ValueError(f"{name} {len(blob)} bytes != declared "
+            raw = _blob_bytes(blob, shape=meta["shape"],
+                              dtype=self.logits_dtype,
+                              byte_order=self.byte_order)
+            if len(raw) != meta["nbytes"]:
+                raise ValueError(f"{name} {len(raw)} bytes != declared "
                                  f"shape/dtype {meta['nbytes']} bytes")
-            object.__setattr__(self, name, bytes(blob))
+            object.__setattr__(self, name, raw)
         object.__setattr__(self, "logits_shape", tuple(meta["shape"]))
         object.__setattr__(self, "workload", _freeze(_thaw(self.workload)))
         object.__setattr__(self, "treatment", _freeze(_thaw(self.treatment)))
         object.__setattr__(self, "timing_samples", _freeze(
             _validate_timing_samples(self.timing_samples, require_arms=True)))
+        if self.bench_rows is not None:
+            if not isinstance(self.bench_rows, (dict, MappingProxyType)):
+                raise ValueError("bench_rows must be a dict of arms")
+            # canonical-checkable + frozen; completeness judged by verifier
+            _canonical(_thaw(self.bench_rows))
+            object.__setattr__(self, "bench_rows",
+                               _freeze(_thaw(self.bench_rows)))
 
     @classmethod
     def from_candidate(cls, candidate: Candidate, **kw):
@@ -1201,8 +1415,15 @@ class VerifiedExperiment:
     effort: float | None = None
     gain_kind: str = "end_to_end_tok_s"
     note: str = ""
-    min_gain: float = 0.01
-    noise_margin: float = 0.0
+    min_gain: float = VERIFICATION_POLICY["min_gain"]
+    noise_margin: float = VERIFICATION_POLICY["noise_margin"]
+    correctness_ok: bool = False
+    diagnostic_gain: float | None = None
+    bench_rows: object = None
+    policy_version: str = VERIFICATION_POLICY["version"]
+    policy_fingerprint: str = ""
+    reference_logits_raw: bytes | None = field(default=None, repr=False)
+    candidate_logits_raw: bytes | None = field(default=None, repr=False)
     _token: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
@@ -1215,6 +1436,14 @@ class VerifiedExperiment:
         object.__setattr__(self, "logits", _freeze(_thaw(self.logits)))
         object.__setattr__(self, "timing_samples", _freeze(_thaw(
             _validate_timing_samples(self.timing_samples, require_arms=True))))
+        if self.bench_rows is not None:
+            _canonical(_thaw(self.bench_rows))
+            object.__setattr__(self, "bench_rows",
+                               _freeze(_thaw(self.bench_rows)))
+        for name in ("reference_logits_raw", "candidate_logits_raw"):
+            raw = getattr(self, name)
+            if raw is not None:
+                object.__setattr__(self, name, _blob_bytes(raw))
         if isinstance(self.state, str):
             object.__setattr__(self, "state", ExperimentState(self.state))
         self.validate()
@@ -1245,15 +1474,23 @@ class VerifiedExperiment:
             raise ValueError("workload_fingerprint mismatch (immutable)")
         if self.treatment_fingerprint != tfp:
             raise ValueError("treatment_fingerprint mismatch (immutable)")
+        if self.policy_version != VERIFICATION_POLICY["version"] or \
+                self.policy_fingerprint != verification_policy_fingerprint():
+            raise ValueError("verification policy version/fingerprint "
+                             "mismatch (fixed policy, not candidate-set)")
+        if float(self.min_gain) != VERIFICATION_POLICY["min_gain"] or \
+                float(self.noise_margin) != VERIFICATION_POLICY["noise_margin"]:
+            raise ValueError("min_gain/noise_margin contradict fixed policy")
         efp = _evidence_fingerprint(wfp, tfp, self.logits,
-                                    self.timing_samples, self.min_gain,
-                                    self.noise_margin)
+                                    self.timing_samples, self.bench_rows)
         if self.evidence_fingerprint != efp:
             raise ValueError("evidence_fingerprint mismatch (immutable)")
-        derived = _derive_outcome(workload=self.workload, logits=self.logits,
-                                  timing_samples=self.timing_samples,
-                                  min_gain=self.min_gain,
-                                  noise_margin=self.noise_margin)
+        derived = _derive_outcome(
+            candidate=self.candidate, area=self.area,
+            gain_kind=self.gain_kind, effort=self.effort,
+            workload=self.workload, treatment=self.treatment,
+            logits=self.logits, timing_samples=self.timing_samples,
+            bench_rows=self.bench_rows)
         if derived["decision"] != self.decision:
             raise ValueError(f"decision {self.decision!r} contradicts "
                              f"evidence-derived {derived['decision']!r}")
@@ -1265,6 +1502,40 @@ class VerifiedExperiment:
                              f"sample-derived {dg!r}")
         if derived["reason"] != self.reason:
             raise ValueError("reason contradicts evidence-derived reason")
+        if type(self.correctness_ok) is not bool or \
+                self.correctness_ok != derived["correctness_ok"]:
+            raise ValueError("correctness_ok contradicts evidence")
+        dd, md = derived["diagnostic_gain"], self.diagnostic_gain
+        if (dd is None) != (md is None) or (
+                dd is not None and not math.isclose(float(md), dd,
+                                                    rel_tol=1e-12, abs_tol=1e-15)):
+            raise ValueError("diagnostic_gain contradicts evidence")
+        if self.measured_gain is not None and self.diagnostic_gain is not None:
+            raise ValueError("measured and diagnostic gain are exclusive")
+        if not self.correctness_ok and self.measured_gain is not None:
+            raise ValueError("correctness failure has no performance reward")
+        # raw logits, when present, recompute the summary exactly:
+        # a substituted summary cannot validate against the artifacts
+        if (self.reference_logits_raw is None) != \
+                (self.candidate_logits_raw is None):
+            raise ValueError("raw logits artifacts must come in pairs")
+        if self.reference_logits_raw is not None:
+            meta = _validate_logits_metadata(self.logits,
+                                             require_evidence=True)
+            recomputed = compare_logits_binary(
+                self.reference_logits_raw, self.candidate_logits_raw,
+                shape=meta["shape"], dtype=meta["dtype"],
+                byte_order=meta["byte_order"],
+                atol=VERIFICATION_POLICY["atol"],
+                rtol=VERIFICATION_POLICY["rtol"], require_argmax=True)
+            for k in ("ok", "reason", "shape", "dtype", "byte_order",
+                      "nbytes", "max_abs_err", "argmax_match", "argmax_rows",
+                      "reference_sha256", "candidate_sha256",
+                      "reference_nbytes", "candidate_nbytes"):
+                if recomputed.get(k) != meta.get(k):
+                    raise ValueError(
+                        f"logits summary {k} contradicts raw artifacts "
+                        "(summary substitution rejected)")
         for k in ("baseline_tok_s", "candidate_tok_s",
                   "baseline_stddev", "candidate_stddev"):
             if not _finite_number(getattr(self, k)) or not math.isclose(
@@ -1283,22 +1554,44 @@ class VerifiedExperiment:
     def _with_state(self, state):
         return replace(self, state=state)
 
-    def to_dict(self) -> dict:
+    def _artifact_refs(self, include_raw=False):
+        meta = _thaw(self.logits)
+        refs = {}
+        for arm, raw in (("reference", self.reference_logits_raw),
+                         ("candidate", self.candidate_logits_raw)):
+            ref = {"sha256": meta[f"{arm}_sha256"],
+                   "nbytes": meta[f"{arm}_nbytes"]}
+            if include_raw:
+                if raw is None:
+                    raise ValueError("raw logits artifact unavailable for "
+                                     "self-contained export")
+                ref["data_b64"] = base64.b64encode(raw).decode()
+            refs[arm] = ref
+        return refs
+
+    def to_dict(self, include_raw=False) -> dict:
         return {"attempt_id": self.attempt_id, "ts": float(self.ts),
                 "state": self.state.value, "candidate": self.candidate,
                 "area": self.area, "decision": self.decision,
                 "measured_gain": (float(self.measured_gain)
                                   if self.measured_gain is not None else None),
+                "diagnostic_gain": (float(self.diagnostic_gain)
+                                    if self.diagnostic_gain is not None else None),
+                "correctness_ok": bool(self.correctness_ok),
                 "reason": self.reason, "gain_kind": self.gain_kind,
                 "effort": (float(self.effort) if self.effort is not None else None),
                 "note": self.note, "min_gain": float(self.min_gain),
                 "noise_margin": float(self.noise_margin),
+                "policy_version": self.policy_version,
+                "policy_fingerprint": self.policy_fingerprint,
                 "workload": _thaw(self.workload),
                 "treatment": _thaw(self.treatment),
                 "workload_fingerprint": self.workload_fingerprint,
                 "treatment_fingerprint": self.treatment_fingerprint,
                 "evidence_fingerprint": self.evidence_fingerprint,
                 "logits": _thaw(self.logits),
+                "logits_artifacts": self._artifact_refs(include_raw),
+                "bench_rows": _thaw(self.bench_rows) if self.bench_rows else None,
                 "timing_samples": _thaw(self.timing_samples),
                 "baseline_tok_s": float(self.baseline_tok_s),
                 "candidate_tok_s": float(self.candidate_tok_s),
@@ -1321,12 +1614,15 @@ class VerifiedExperiment:
         if not isinstance(d, dict):
             raise ValueError("experiment record must be a dict")
         required = {"attempt_id", "ts", "state", "candidate", "area",
-                    "decision", "measured_gain", "reason", "gain_kind",
+                    "decision", "measured_gain", "diagnostic_gain",
+                    "correctness_ok", "reason", "gain_kind",
                     "workload", "treatment", "workload_fingerprint",
                     "treatment_fingerprint", "evidence_fingerprint",
-                    "logits", "timing_samples", "baseline_tok_s",
+                    "logits", "logits_artifacts", "bench_rows",
+                    "timing_samples", "baseline_tok_s",
                     "candidate_tok_s", "baseline_stddev",
-                    "candidate_stddev", "min_gain", "noise_margin"}
+                    "candidate_stddev", "min_gain", "noise_margin",
+                    "policy_version", "policy_fingerprint"}
         missing = required - set(d)
         if missing:
             raise ValueError(f"experiment record missing {sorted(missing)}; "
@@ -1336,6 +1632,32 @@ class VerifiedExperiment:
             raise ValueError(f"unknown experiment record fields: {sorted(unknown)}")
         if d["state"] not in ("verified", "committed"):
             raise ValueError(f"record state {d['state']!r} is not verified/committed")
+        # artifact refs must agree with the logits summary; embedded
+        # raw data (export form) is decoded and recomputed in validate
+        refs = d["logits_artifacts"]
+        if not isinstance(refs, dict) or set(refs) != {"reference", "candidate"}:
+            raise ValueError("logits_artifacts must reference both arms")
+        meta = d["logits"] if isinstance(d["logits"], dict) else {}
+        raws = {}
+        for arm in ("reference", "candidate"):
+            ref = refs[arm]
+            if not isinstance(ref, dict) or \
+                    set(ref) - {"sha256", "nbytes", "data_b64"}:
+                raise ValueError(f"logits artifact ref {arm} invalid")
+            if ref.get("sha256") != meta.get(f"{arm}_sha256") or \
+                    ref.get("nbytes") != meta.get(f"{arm}_nbytes"):
+                raise ValueError(f"logits artifact ref {arm} contradicts summary")
+            if "data_b64" in ref:
+                try:
+                    raw = base64.b64decode(ref["data_b64"], validate=True)
+                except Exception as e:
+                    raise ValueError(f"logits artifact {arm} bad base64") from e
+                if hashlib.sha256(raw).hexdigest() != ref["sha256"] or \
+                        len(raw) != ref["nbytes"]:
+                    raise ValueError(f"logits artifact {arm} hash/size mismatch")
+                raws[arm] = raw
+        if raws and set(raws) != {"reference", "candidate"}:
+            raise ValueError("raw logits artifacts must come in pairs")
         return cls(candidate=d["candidate"], area=d["area"],
                    attempt_id=d["attempt_id"], workload=d["workload"],
                    treatment=d["treatment"], logits=d["logits"],
@@ -1351,27 +1673,39 @@ class VerifiedExperiment:
                    candidate_stddev=d["candidate_stddev"], ts=d["ts"],
                    effort=d.get("effort"), gain_kind=d["gain_kind"],
                    note=d.get("note", ""), min_gain=d["min_gain"],
-                   noise_margin=d["noise_margin"], _token=_VERIFIER_TOKEN)
+                   noise_margin=d["noise_margin"],
+                   correctness_ok=d["correctness_ok"],
+                   diagnostic_gain=d["diagnostic_gain"],
+                   bench_rows=d["bench_rows"],
+                   policy_version=d["policy_version"],
+                   policy_fingerprint=d["policy_fingerprint"],
+                   reference_logits_raw=raws.get("reference"),
+                   candidate_logits_raw=raws.get("candidate"),
+                   _token=_VERIFIER_TOKEN)
 
 # Legacy name: a record IS a verified experiment now.
 ExperimentRecord = VerifiedExperiment
 
 class ExperimentVerifier:
-    """Independent verifier: derives decision/gain from draft evidence.
-    The draft cannot state an outcome; the brain cannot learn until
-    the verified result is committed to SQLite."""
+    """Independent verifier under the fixed policy: derives
+    decision/gain from draft evidence. The draft cannot state an
+    outcome or loosen tolerances; the brain cannot learn until the
+    verified result is committed to SQLite and read back."""
     def verify(self, draft: ExperimentDraft, *, ts=None) -> VerifiedExperiment:
         if not isinstance(draft, ExperimentDraft):
             raise ValueError("verifier requires an ExperimentDraft")
         logits = compare_logits_binary(
             draft.reference_logits, draft.candidate_logits,
             shape=list(draft.logits_shape), dtype=draft.logits_dtype,
-            byte_order=draft.byte_order, atol=draft.atol, rtol=draft.rtol,
+            byte_order=draft.byte_order,
+            atol=VERIFICATION_POLICY["atol"], rtol=VERIFICATION_POLICY["rtol"],
             require_argmax=True)
-        derived = _derive_outcome(workload=draft.workload, logits=logits,
-                                  timing_samples=draft.timing_samples,
-                                  min_gain=draft.min_gain,
-                                  noise_margin=draft.noise_margin)
+        derived = _derive_outcome(
+            candidate=draft.candidate, area=draft.area,
+            gain_kind=draft.gain_kind, effort=draft.effort,
+            workload=draft.workload, treatment=draft.treatment,
+            logits=logits, timing_samples=draft.timing_samples,
+            bench_rows=draft.bench_rows)
         wfp, tfp = draft.workload_fingerprint, draft.treatment_fingerprint
         return VerifiedExperiment(
             candidate=draft.candidate, area=draft.area,
@@ -1383,25 +1717,32 @@ class ExperimentVerifier:
             state=ExperimentState.VERIFIED, workload_fingerprint=wfp,
             treatment_fingerprint=tfp,
             evidence_fingerprint=_evidence_fingerprint(
-                wfp, tfp, logits, draft.timing_samples, draft.min_gain,
-                draft.noise_margin),
+                wfp, tfp, logits, draft.timing_samples, draft.bench_rows),
             baseline_tok_s=derived["baseline_tok_s"],
             candidate_tok_s=derived["candidate_tok_s"],
             baseline_stddev=derived["baseline_stddev"],
             candidate_stddev=derived["candidate_stddev"],
             ts=float(ts) if ts is not None else time.time(),
             effort=draft.effort, gain_kind=draft.gain_kind, note=draft.note,
-            min_gain=float(draft.min_gain),
-            noise_margin=float(draft.noise_margin), _token=_VERIFIER_TOKEN)
+            correctness_ok=derived["correctness_ok"],
+            diagnostic_gain=derived["diagnostic_gain"],
+            bench_rows=draft.bench_rows,
+            policy_version=VERIFICATION_POLICY["version"],
+            policy_fingerprint=verification_policy_fingerprint(),
+            reference_logits_raw=draft.reference_logits,
+            candidate_logits_raw=draft.candidate_logits,
+            _token=_VERIFIER_TOKEN)
 
 def verify_experiment(draft, *, ts=None) -> VerifiedExperiment:
     return ExperimentVerifier().verify(draft, ts=ts)
 
 class ExperimentLedger:
-    """Transactional SQLite ledger for verified experiments only.
-    Append commits (state -> COMMITTED) before any model update;
-    retry of the same attempt/evidence is idempotent regardless of
-    timestamp; conflicting attempt IDs raise."""
+    """Transactional SQLite ledger + content-addressed raw-logits
+    artifact store. Commit stores artifacts and record atomically and
+    recomputes the summary from raw bytes; replay/read-back recomputes
+    again, so a substituted summary (or tampered artifact) cannot
+    validate. A summary-only record commits only if its artifacts are
+    already in the store and recompute to that summary."""
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1422,6 +1763,11 @@ class ExperimentLedger:
                 if col not in cols:
                     con.execute(f"ALTER TABLE experiment_records "
                                 f"ADD COLUMN {col} TEXT")
+            con.execute("""CREATE TABLE IF NOT EXISTS logits_artifacts (
+                sha256 TEXT PRIMARY KEY,
+                nbytes INTEGER NOT NULL,
+                data BLOB NOT NULL)""")
+            con.commit()
 
     def _connect(self):
         con = sqlite3.connect(self.path, timeout=30.0)
@@ -1429,25 +1775,64 @@ class ExperimentLedger:
         con.execute("PRAGMA synchronous=FULL")
         return con
 
+    def _load_artifacts(self, con, rec):
+        """Fetch raw logits for rec from the store; verify hashes."""
+        meta = _thaw(rec.logits); raws = {}
+        for arm in ("reference", "candidate"):
+            sha, nbytes = meta[f"{arm}_sha256"], meta[f"{arm}_nbytes"]
+            row = con.execute("SELECT nbytes, data FROM logits_artifacts "
+                              "WHERE sha256=?", (sha,)).fetchone()
+            if row is None:
+                raise ValueError(f"raw logits artifact {arm} {sha[:12]}... "
+                                 "not in artifact store; summary-only "
+                                 "evidence cannot commit or replay")
+            if row[0] != nbytes or len(row[1]) != nbytes or \
+                    hashlib.sha256(bytes(row[1])).hexdigest() != sha:
+                raise ValueError(f"raw logits artifact {arm} corrupted "
+                                 "(hash/size mismatch)")
+            raws[arm] = bytes(row[1])
+        return raws
+
+    def _recompute(self, con, rec):
+        """Record with raw artifacts attached; validate() recomputes
+        the summary from them (substitution fails here)."""
+        raws = self._load_artifacts(con, rec)
+        full = replace(rec, reference_logits_raw=raws["reference"],
+                       candidate_logits_raw=raws["candidate"])
+        full.validate()
+        return full
+
     def append(self, verified) -> VerifiedExperiment:
-        """Commit a VerifiedExperiment; returns the COMMITTED record.
-        Drafts/dicts/asserted outcomes are rejected."""
         if not isinstance(verified, VerifiedExperiment):
             raise ValueError("ledger accepts only VerifiedExperiment "
                              "(draft -> verifier -> ledger)")
         verified.validate()
         committed = verified._with_state(ExperimentState.COMMITTED)
         with self._connect() as con:
-            row = con.execute("SELECT canonical_json FROM experiment_records "
-                              "WHERE attempt_id=?",
-                              (committed.attempt_id,)).fetchone()
-            if row is not None:
-                existing = VerifiedExperiment.from_dict(json.loads(row[0]))
-                if existing.identity_json() == committed.identity_json():
-                    return existing  # retry: original ts/state preserved
-                raise ValueError(f"attempt_id {committed.attempt_id!r} "
-                                 "already committed with different evidence")
+            con.execute("BEGIN IMMEDIATE")
             try:
+                row = con.execute(
+                    "SELECT canonical_json FROM experiment_records "
+                    "WHERE attempt_id=?", (committed.attempt_id,)).fetchone()
+                if row is not None:
+                    existing = VerifiedExperiment.from_dict(json.loads(row[0]))
+                    if existing.identity_json() != committed.identity_json():
+                        raise ValueError(
+                            f"attempt_id {committed.attempt_id!r} already "
+                            "committed with different evidence")
+                    full = self._recompute(con, existing)
+                    con.commit()
+                    return full._with_state(ExperimentState.COMMITTED)
+                # store raw artifacts (or require them already stored)
+                if committed.reference_logits_raw is not None:
+                    for raw in (committed.reference_logits_raw,
+                                committed.candidate_logits_raw):
+                        con.execute(
+                            "INSERT OR IGNORE INTO logits_artifacts "
+                            "(sha256, nbytes, data) VALUES (?,?,?)",
+                            (hashlib.sha256(raw).hexdigest(), len(raw), raw))
+                # recompute from the store before the record lands
+                full = self._recompute(con, committed)
                 con.execute(
                     "INSERT INTO experiment_records (attempt_id, canonical_json,"
                     " workload_fingerprint, treatment_fingerprint, decision,"
@@ -1462,27 +1847,43 @@ class ExperimentLedger:
                      float(committed.ts), committed.state.value,
                      committed.evidence_fingerprint))
                 con.commit()
-            except sqlite3.IntegrityError as e:
-                con.rollback()
-                raise ValueError(f"attempt_id {committed.attempt_id!r} conflict") from e
-        return committed
+            except BaseException:
+                con.rollback(); raise
+        return full
+
+    def get(self, attempt_id):
+        """Read back one committed record by attempt ID, recomputing
+        raw logits from the artifact store. None if absent."""
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise ValueError("attempt_id required")
+        with self._connect() as con:
+            row = con.execute("SELECT canonical_json FROM experiment_records "
+                              "WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if row is None:
+                return None
+            d = json.loads(row[0])
+            if not isinstance(d, dict) or d.get("state") not in (
+                    "verified", "committed"):
+                return None  # legacy unverified row never teaches
+            rec = VerifiedExperiment.from_dict(d)
+            return self._recompute(con, rec)._with_state(
+                ExperimentState.COMMITTED)
 
     def records(self) -> list:
-        """Committed verified experiments, re-derived on read. Legacy
-        unverified rows are skipped (they can never teach); a row that
-        claims verified/committed but contradicts its evidence raises."""
+        """Committed records, each recomputed from raw artifacts."""
         with self._connect() as con:
             rows = con.execute("SELECT canonical_json FROM experiment_records "
                                "ORDER BY ts, attempt_id").fetchall()
-        out = []
-        for (canon,) in rows:
-            d = json.loads(canon)
-            if not isinstance(d, dict) or d.get("state") not in (
-                    "verified", "committed"):
-                continue  # legacy unverified row
-            rec = VerifiedExperiment.from_dict(d)
-            out.append(rec._with_state(ExperimentState.COMMITTED))
-        return out
+            out = []
+            for (canon,) in rows:
+                d = json.loads(canon)
+                if not isinstance(d, dict) or d.get("state") not in (
+                        "verified", "committed"):
+                    continue
+                rec = VerifiedExperiment.from_dict(d)
+                out.append(self._recompute(con, rec)._with_state(
+                    ExperimentState.COMMITTED))
+            return out
 
     def __len__(self):
         return len(self.records())
@@ -1494,8 +1895,10 @@ class ExperimentLedger:
                                  Path(str(self.path) + "-journal")],
                           "export_jsonl")
         recs = self.records()
-        _atomic_write(dest, "".join(r.canonical_json() + "\n"
-                                    for r in recs).encode())
+        _atomic_write(dest, "".join(
+            json.dumps(r.to_dict(include_raw=True), sort_keys=True,
+                       separators=(",", ":"), allow_nan=False) + "\n"
+            for r in recs).encode())
         return len(recs)
 
 
@@ -1578,6 +1981,29 @@ def build_bundle(out_zip, *, round_no: int, include: list, benchmarks: dict,
                              f"{seen_folded[folded]!r} vs {arc!r}")
         seen_folded[folded] = arc
         entries[arc] = data
+    seen_inodes = {}
+    def read_input(f, arc):
+        # hardlink/symlink identity: an input that IS the output file
+        # (same inode, any name) or another included input is rejected
+        try:
+            st = f.stat()
+        except OSError as e:
+            raise FileNotFoundError(f"bundle include unreadable: {f}") from e
+        ident = (st.st_dev, st.st_ino)
+        if out_zip.exists():
+            ost = out_zip.stat()
+            if ident == (ost.st_dev, ost.st_ino):
+                raise ValueError(f"bundle input {f} is the output file "
+                                 "(hardlink/symlink identity)")
+        if ident in seen_inodes:
+            raise ValueError(f"duplicate bundle input identity: {f} is "
+                             f"the same file as {seen_inodes[ident]}")
+        seen_inodes[ident] = f
+        data = f.read_bytes()
+        st2 = f.stat()
+        if (st2.st_dev, st2.st_ino, st2.st_size) != (ident[0], ident[1], len(data)):
+            raise ValueError(f"bundle input changed while reading: {f}")
+        add(arc, data)
     for item in include:
         p = Path(item)
         if not p.exists():
@@ -1585,11 +2011,11 @@ def build_bundle(out_zip, *, round_no: int, include: list, benchmarks: dict,
         if p.is_dir():
             files = [f for f in sorted(p.rglob("*")) if f.is_file()
                      and not (_BUNDLE_EXCLUDE_DIRS & set(f.parts))
-                     and f.suffix != ".pyc" and f.resolve() != out_zip.resolve()]
+                     and f.suffix != ".pyc"]
             for f in files:
-                add(str(f.relative_to(p.parent)), f.read_bytes())
+                read_input(f, str(f.relative_to(p.parent)))
         else:
-            add(p.name, p.read_bytes())
+            read_input(p, p.name)
     test_entries = [a for a in entries
                     if Path(a).name.startswith("test_") and a.endswith(".py")]
     for a in test_entries:
@@ -1608,10 +2034,21 @@ def build_bundle(out_zip, *, round_no: int, include: list, benchmarks: dict,
                                 "size": len(data)}
                           for arc, data in sorted(entries.items())},
                 "manifest_note": "covers every zip entry except MANIFEST.json itself"}
-    with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as z:
-        for arc, data in sorted(entries.items()):
-            z.writestr(arc, data)
-        z.writestr("MANIFEST.json", json.dumps(manifest, indent=1, allow_nan=False))
+    fd, tmp = tempfile.mkstemp(dir=out_zip.parent,
+                               prefix=out_zip.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            with zipfile.ZipFile(fh, "w", zipfile.ZIP_DEFLATED) as z:
+                for arc, data in sorted(entries.items()):
+                    z.writestr(arc, data)
+                z.writestr("MANIFEST.json",
+                           json.dumps(manifest, indent=1, allow_nan=False))
+            fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, out_zip)  # atomic publish
+    except BaseException:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
     manifest["bundle"] = str(out_zip)
     manifest["bundle_sha256"] = hashlib.sha256(out_zip.read_bytes()).hexdigest()
     manifest["bundle_size"] = out_zip.stat().st_size
