@@ -11,7 +11,8 @@ from replicate.gguf_tiny import build_gguf_bytes, read_gguf_header, tensor_nbyte
 
 W = {"model": "tiny.gguf", "model_sha256": "a" * 64, "seed": 42,
      "n_prompt": 128, "n_gen": 64, "n_threads": 4, "n_vocab": 2,
-     "n_depth": 0, "use_mmap": True, "flash_attn": False}
+     "n_depth": 0, "use_mmap": True, "flash_attn": False,
+     "prompt_token_hash": "b" * 64}
 T = {"candidate": "build-flags", "area": "build", "flags": ["-O3", "-march=native"],
      "baseline_build_commit": "base0001", "candidate_build_commit": "cand0002",
      "baseline_executable_sha256": "c" * 64,

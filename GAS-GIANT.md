@@ -60,6 +60,62 @@ NumPy. BPE pair-count declined at 0.88x. These are not candidates;
 Copperhead enters llama.cpp via FFI-generated Rust or proven tooling
 gaps only. See `gasgiant.REJECTED`.
 
+## Round 12 — expert round-11 REVISE fixes (2026-12-17)
+
+Fork build still blocked pending owner approval; clone untouched.
+Expert round 11: 536/536 bundled, prior adversarial 230/306, new
+adversarial 7/17, migration harness 10/11. Verification policy
+bumped to `gas-giant-verification/12` (v5-v11 retained for
+migration).
+
+- Atomic schema migration + durable schema version: schema DDL,
+  record migration, learning-event/attribution/provenance backfill
+  and the `PRAGMA user_version = 12` bump commit in ONE
+  transaction. A corrupt record mid-migration rolls the DB back
+  to its exact pre-migration state. Deleted tables/columns (from
+  a versioned DB, an era-inconsistent legacy DB, or after open)
+  are relational corruption, never silently recreated.
+- Version-independent experiment identity: alias/event identity is
+  evidence only (policy/outcome/historical annotations and
+  era-added declarations normalized away), so migrated retries
+  (same attempt or new alias, v5/v6/v10/v11) resolve to the
+  canonical record. Explicit era declarations on both sides must
+  still agree -- a corrected resubmission is different evidence.
+- Canonical DB/lock identity: symlinked DB paths and parent dirs
+  resolve to the same ledger and the same unified lock.
+- Export cannot replace `.lock` (direct, brain/ledger suffix, or
+  via symlink): replacing a lock file destroys lock identity.
+- Relational corruption strict: negative/zero/reordered learning
+  event seq, corrupt migration provenance (pre-identity must
+  parse, name the attempt, match core evidence, and its evidence
+  fingerprint must recompute), and deleted tables all raise.
+- `prompt_token_hash` required: workload, plan, bench summary,
+  bench originals and correctness evidence must carry the sha256
+  of the prompt token ids (parser derives it from
+  `prompt_tokens` and groups by it). Era records failing current
+  evidence only on round-12 declarations keep their historical
+  outcome.
+- Correctness artifact identity separate: logits carry a
+  `correctness_identity` block (artifact hashes/shape/dtype +
+  model/seed/prompt-token/workload/build identity) validated
+  exactly; performance identity cannot stand in for it.
+- `brain.learn(alias)` truthful: True only if that call applied
+  the canonical learning; already-learned alias/canonical is
+  False.
+- Learning attribution persisted in events: credit/attempts/
+  gain/failure/correctness/audit/historical attribution is
+  computed once (shared brain/ledger computation), stored in
+  `learning_events.attribution_json` in the commit transaction,
+  backfilled on migration, and validated exactly on replay.
+- Round-6 audit migration: genuine era audit evidence (no
+  stamps, no prompt_token_hash, no round-11 tables) migrates with
+  its penalty once, retry resolves, attribution persisted.
+
+582 tests total: 578 pass in this environment (536 prior + 46 new
+round-12 adversarial tests) and the same 4 pre-existing
+environment failures as round 11 (Copperhead twin/dequant module
+absent, engine apply/admin) -- no new failures.
+
 ## Round 11 — expert round-10 REVISE fixes (2026-12-17)
 
 Fork build still blocked pending owner approval; clone untouched.

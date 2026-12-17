@@ -154,7 +154,7 @@ def test_policy_immutable():
         VERIFICATION_POLICY["atol"] = 1e9
     with pytest.raises(TypeError):
         del VERIFICATION_POLICY["atol"]
-    assert VERIFICATION_POLICY["version"] == "gas-giant-verification/11"
+    assert VERIFICATION_POLICY["version"] == "gas-giant-verification/12"
 
 # ---- parser alias / cpu_strict / poll / malformed samples
 def _row(**kw):

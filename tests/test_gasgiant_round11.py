@@ -490,6 +490,7 @@ def test_round5_authentic_success_migrates(tmp_path):
     _sql(db, "DELETE FROM measurement_ids")
     _sql(db, "DROP TABLE learning_events")
     _sql(db, "DROP TABLE migration_provenance")
+    _sql(db, "PRAGMA user_version = 0")  # genuine era DB: no durable version
     replayed = GasGiantBrain(db)
     rec = ExperimentLedger(db).get("old5")
     assert rec.decision == "keep"
@@ -521,6 +522,7 @@ def test_round6_authentic_audit_migrates_with_penalty(tmp_path):
          (d["workload_fingerprint"], d["treatment_fingerprint"]))
     _sql(db, "DROP TABLE learning_events")
     _sql(db, "DROP TABLE migration_provenance")
+    _sql(db, "PRAGMA user_version = 0")  # genuine era DB: no durable version
     replayed = GasGiantBrain(db)
     rec = ExperimentLedger(db).get("audit6")
     assert rec.decision == "revert"
