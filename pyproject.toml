@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "replicate-loop"
+version = "2.0.0"
+description = "Self-improving code loop: baked-in decision-model brain, transform library, Copperhead tournament, sandbox verification"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["copperhead-rust-python[accelerated]>=1.3"]
+
+[project.optional-dependencies]
+llama = ["llama-cpp-python"]   # optional local GGUF suggester; model never downloaded
+dev = ["pytest"]
+
+[project.scripts]
+replicate = "replicate.cli:main"
+
+[tool.setuptools]
+packages = ["replicate"]
+
+[tool.setuptools.package-data]
+replicate = ["model_weights.json"]
